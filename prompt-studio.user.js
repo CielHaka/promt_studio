@@ -2,7 +2,7 @@
 // @name         🧰 AI Studio Prompt Studio
 // @author       @Mèo-xù
 // @namespace    https://aistudio.google.com/
-// @version      2.4.1
+// @version      2.4.2
 // @updateURL    https://raw.githubusercontent.com/CielHaka/promt_studio/main/prompt-studio.user.js
 // @downloadURL  https://raw.githubusercontent.com/CielHaka/promt_studio/main/prompt-studio.user.js
 // @description  Tiện ích độc lập cho Google AI Studio: Nút mở gọn trong thanh menu trái, Freeze System Prompt siêu nhanh không phá layout, Turbo Render >300k–500k token, Mèo PiP + Âm nền giữ tab, Chuông báo 3 kiểu, Worker nén rác & tách Lorebook, Hàng đợi lệnh ĐẦU/CUỐI, Tin từ tác giả & Tự động cập nhật GitHub.
@@ -25,7 +25,7 @@
   if (window.__AISTUDIO_PROMPT_STUDIO_ACTIVE__) return;
   window.__AISTUDIO_PROMPT_STUDIO_ACTIVE__ = true;
 
-  const APP_VER = '2.4.1';
+  const APP_VER = '2.4.2';
   const GH_BASE = 'https://raw.githubusercontent.com/CielHaka/promt_studio/main/';
   const GH_SCRIPT_URL = GH_BASE + 'prompt-studio.user.js';
   const GH_ANN_URL = GH_BASE + 'tin.json';
@@ -2107,22 +2107,88 @@
     });
   }
 
+  function sanitizeModelDisplayName(raw) {
+    let t = String(raw || '').replace(ICON_WORD_RX, ' ').replace(/\s+/g, ' ').trim();
+    if (!t) return '';
+    // Tách nếu lỡ bị dính liền slug model-id (VD: "Gemini 4 Argongemini-4-argonA highly...")
+    const slugSplit = t.match(/^(.{3,64}?)(?:gemini|gemma|imagen|veo|learnlm)-[a-z0-9.\-]+/i);
+    if (slugSplit && slugSplit[1].trim().length >= 4) {
+      t = slugSplit[1].trim();
+    }
+    return t.slice(0, 68).trim();
+  }
+
   function readModelName(btnEl) {
     const btn = btnEl || findModelSelectorEl();
     if (!btn) return '';
     try {
-      const clone = btn.cloneNode(true);
-      clone.querySelectorAll('mat-icon, .material-symbols-outlined, .material-symbols-rounded, .google-symbols, .material-icons, svg, [aria-hidden="true"]').forEach(n => n.remove());
-      const lines = (clone.innerText || clone.textContent || '')
+      // 1. Ưu tiên đọc trực tiếp tiêu đề tên Model trong DOM thật (tránh dính mô tả bên dưới)
+      const titleEl = btn.querySelector(
+        '.model-name, .model-title, [class*="model-name" i], [class*="model-title" i], [class*="display-name" i], h1, h2, h3, h4, .title, .name'
+      );
+      if (titleEl && !titleEl.closest('mat-icon, svg')) {
+        const direct = sanitizeModelDisplayName(cleanUiText(titleEl));
+        if (direct && MODEL_KW_RX.test(direct)) return direct;
+      }
+      // 2. Dùng innerText trên phần tử ĐANG GẮN DOM (trình duyệt tự tách dòng chuẩn theo từng thẻ block)
+      const liveText = (btn.innerText || '')
         .replace(ICON_WORD_RX, ' ')
         .split(/\r?\n/)
-        .map(s => s.replace(/\s+/g, ' ').trim())
-        .filter(s => s && !/^(model|models|preview|new)$/i.test(s));
-      const modelLine = lines.find(l => MODEL_KW_RX.test(l));
-      return modelLine || lines[0] || '';
+        .map(line => line.replace(/\s+/g, ' ').trim())
+        .filter(line => line && line.length <= 72 && !/^(model|models|preview|new|beta|compare)$/i.test(line));
+      const prettyLine = liveText.find(l => MODEL_KW_RX.test(l) && !/^[a-z0-9._-]+$/.test(l));
+      if (prettyLine) return sanitizeModelDisplayName(prettyLine);
+      const anyModelLine = liveText.find(l => MODEL_KW_RX.test(l));
+      if (anyModelLine) return sanitizeModelDisplayName(anyModelLine);
+      if (liveText[0]) return sanitizeModelDisplayName(liveText[0]);
+      return sanitizeModelDisplayName(cleanUiText(btn));
     } catch (e) {
-      return cleanUiText(btn);
+      return sanitizeModelDisplayName(cleanUiText(btn));
     }
+  }
+
+  function readSelectDisplayText(sel) {
+    if (!sel) return '';
+    try {
+      // 1. Thẻ <select> gốc của trình duyệt: lấy đúng option đang chọn (không lấy tất cả option nối lại!)
+      if (sel.tagName === 'SELECT') {
+        const opt = (sel.selectedOptions && sel.selectedOptions[0]) || (sel.options && sel.options[sel.selectedIndex]);
+        return opt ? (opt.textContent || '').replace(/\s+/g, ' ').trim() : String(sel.value || '').trim();
+      }
+      // 2. Nếu bọc thẻ <select> bên trong
+      const innerNative = sel.querySelector('select');
+      if (innerNative) {
+        const opt = (innerNative.selectedOptions && innerNative.selectedOptions[0]) || (innerNative.options && innerNative.options[innerNative.selectedIndex]);
+        if (opt && (opt.textContent || '').trim()) return opt.textContent.replace(/\s+/g, ' ').trim();
+      }
+      // 3. Angular Material mat-select: chỉ đọc đúng nút chứa chữ giá trị đang chọn
+      const valNode = sel.querySelector(
+        '.mat-mdc-select-value-text, .mat-select-value-text, .mat-mdc-select-min-line, .mdc-select__selected-text, [class*="select-value" i], [class*="selected-text" i]'
+      );
+      if (valNode) {
+        const vt = cleanUiText(valNode);
+        if (vt) return vt;
+      }
+      // 4. Fallback an toàn: loại bỏ mọi thẻ option/listbox ẩn trước khi đọc text
+      const clone = sel.cloneNode(true);
+      clone.querySelectorAll('option, select, mat-option, [role="option"], [role="listbox"], mat-icon, .material-symbols-outlined, .material-symbols-rounded, .google-symbols, .material-icons, svg, [aria-hidden="true"], [hidden], .cdk-visually-hidden').forEach(n => n.remove());
+      const lines = (clone.textContent || '').replace(ICON_WORD_RX, ' ').split(/\r?\n/).map(x => x.replace(/\s+/g, ' ').trim()).filter(Boolean);
+      const raw = lines[0] || '';
+      // Nếu vẫn chứa nhiều từ ghép kiểu "HighLowMediumHigh" thì rút riêng mức đầu tiên
+      const m = raw.match(/^(Extra\s*High|Very\s*High|High|Medium|Low|Minimal|Off|None)/i);
+      return m ? m[1].replace(/\s+/g, ' ').trim() : raw;
+    } catch (e) {
+      return '';
+    }
+  }
+
+  function readInlineSelectOptions(sel) {
+    if (!sel) return [];
+    const nativeSel = sel.tagName === 'SELECT' ? sel : sel.querySelector('select');
+    if (nativeSel && nativeSel.options && nativeSel.options.length) {
+      return Array.from(nativeSel.options).map(o => (o.textContent || '').replace(/\s+/g, ' ').trim()).filter(Boolean);
+    }
+    return [];
   }
 
   function getDefaultThinkingLevels(modelName) {
@@ -2132,9 +2198,10 @@
     return ['Low', 'Medium', 'High'];
   }
 
-  function findSettingsSectionByLabel(labelRx) {
+  function findSettingsSectionByLabel(labelRx, ctrlSelector) {
     const panel = getRunPanel();
     if (!panel) return null;
+    const ctrlSel = ctrlSelector || 'input, mat-select, [role="combobox"], select, mat-slide-toggle, [role="switch"], mat-button-toggle, mat-slider, [role="slider"], button[aria-haspopup]';
     const els = $$('label, h3, h4, span, div, p', panel);
     for (let i = 0; i < els.length; i++) {
       const n = els[i];
@@ -2144,18 +2211,82 @@
       if (!txt || txt.length > 42) continue;
       if (!labelRx.test(txt)) continue;
       let box = n.parentElement;
-      for (let k = 0; k < 5 && box && box !== panel; k++, box = box.parentElement) {
+      for (let k = 0; k < 6 && box && box !== panel; k++, box = box.parentElement) {
         const r = box.getBoundingClientRect();
-        if (r.height > 230) break;
+        if (r.height > 260) break;
         const selects = box.querySelectorAll('mat-select, [role="combobox"], select').length;
         const toggles = box.querySelectorAll('mat-slide-toggle, [role="switch"]').length;
         if (selects > 1 || toggles > 2) break;
-        if (box.querySelector('input, mat-select, [role="combobox"], select, mat-slide-toggle, [role="switch"], mat-button-toggle, mat-slider, button[aria-haspopup]')) {
-          return box;
-        }
+        if (box.querySelector(ctrlSel)) return box;
       }
     }
     return null;
+  }
+
+  function findTemperatureControls(panel) {
+    const inpSel = 'input[type="range"], input[type="number"], input[type="text"], input:not([type="checkbox"]):not([type="radio"]):not([type="hidden"])';
+    const boxCandidates = [];
+
+    // 1. Các thẻ mang class / data-test-id temperature (chỉ nhận nếu chính nó hoặc cha gần có input/slider thật!)
+    const tagged = $$('[data-test-id*="temperature" i], [class*="temperature" i]', panel);
+    for (let i = 0; i < tagged.length; i++) {
+      let cur = tagged[i];
+      for (let up = 0; up < 5 && cur && cur !== panel; up++, cur = cur.parentElement) {
+        if (cur.closest(SKIP_PARENT)) break;
+        const r = cur.getBoundingClientRect();
+        if (r.height > 260) break;
+        if (cur.querySelector(inpSel)) {
+          if (!boxCandidates.includes(cur)) boxCandidates.push(cur);
+          break;
+        }
+      }
+    }
+
+    // 2. Tìm theo nhãn chữ "Temperature" trên giao diện (chính xác nhất trên GGAI mới)
+    const byLbl = findSettingsSectionByLabel(/^temperature$/i, inpSel);
+    if (byLbl && !boxCandidates.includes(byLbl)) boxCandidates.push(byLbl);
+
+    // 3. Tìm trực tiếp input có aria-label Temperature
+    const directInps = $$('input[aria-label*="temperature" i], mat-slider[aria-label*="temperature" i] input', panel);
+    for (let i = 0; i < directInps.length; i++) {
+      const host = directInps[i].closest('div, section, ms-slider') || directInps[i].parentElement;
+      if (host && !boxCandidates.includes(host)) boxCandidates.push(host);
+    }
+
+    for (let i = 0; i < boxCandidates.length; i++) {
+      const box = boxCandidates[i];
+      if (!isVis(box)) continue;
+      const sliderHost = $('mat-slider, [role="slider"]', box);
+      const sliderDisabled = !!(sliderHost && (
+        sliderHost.getAttribute('aria-disabled') === 'true' ||
+        sliderHost.classList.contains('mat-mdc-slider-disabled') ||
+        sliderHost.hasAttribute('disabled')
+      ));
+      const rngEl = $('input[type="range"]', box);
+      const numEl = $('input[type="number"], input[type="text"], input:not([type="range"]):not([type="checkbox"]):not([type="radio"]):not([type="hidden"])', box);
+      const activeInp = (numEl && isVis(numEl)) ? numEl : ((rngEl && isVis(rngEl)) ? rngEl : (numEl || rngEl));
+      if (!activeInp) continue;
+      const isDisabled = sliderDisabled || activeInp.disabled || activeInp.getAttribute('aria-disabled') === 'true';
+      if (isDisabled) continue;
+
+      const rawVal = parseFloat(activeInp.value);
+      const rawRngVal = rngEl ? parseFloat(rngEl.value) : NaN;
+      const val = Number.isFinite(rawVal) ? rawVal : (Number.isFinite(rawRngVal) ? rawRngVal : 1.0);
+      const minSrc = rngEl || numEl;
+      const rawMin = parseFloat(minSrc && minSrc.min);
+      const rawMax = parseFloat(minSrc && minSrc.max);
+      const rawStep = parseFloat(minSrc && minSrc.step);
+      return {
+        supported: true,
+        value: val,
+        min: Number.isFinite(rawMin) ? rawMin : 0,
+        max: Number.isFinite(rawMax) && rawMax > 0 ? rawMax : 2,
+        step: Number.isFinite(rawStep) && rawStep > 0 ? rawStep : 0.05,
+        numEl,
+        rngEl
+      };
+    }
+    return { supported: false, value: 1.0, min: 0, max: 2, step: 0.05, numEl: null, rngEl: null };
   }
 
   function inspectStudioControls() {
@@ -2166,30 +2297,14 @@
 
     let temp = { supported: false, value: 1.0, min: 0, max: 2, step: 0.05, numEl: null, rngEl: null };
     if (panelMounted && panel) {
-      const tempBox = $('[data-test-id*="temperature" i], [class*="temperature" i]', panel) || findSettingsSectionByLabel(/^temperature$/i);
-      if (tempBox) {
-        const numEl = $('input[type="number"]', tempBox);
-        const rngEl = $('input[type="range"]', tempBox);
-        const activeInp = numEl || rngEl;
-        const isDisabled = activeInp ? (activeInp.disabled || activeInp.getAttribute('aria-disabled') === 'true') : true;
-        if (activeInp && !isDisabled) {
-          temp = {
-            supported: true,
-            value: parseFloat(activeInp.value) || 0,
-            min: parseFloat(activeInp.min) || 0,
-            max: parseFloat(activeInp.max) || 2,
-            step: parseFloat(activeInp.step) || 0.05,
-            numEl,
-            rngEl
-          };
-        }
-      }
+      temp = findTemperatureControls(panel);
     }
 
     let thinking = {
       supported: false,
       levelSelect: null,
       levelText: '',
+      inlineOpts: [],
       levelButtons: [],
       switchEl: null,
       switchOn: false,
@@ -2198,17 +2313,30 @@
       budgetMax: 32768
     };
     if (panelMounted && panel) {
-      const thLevelBox = $('[class*="thinking-level" i], [data-test-id*="thinking-level" i]', panel) ||
-        findSettingsSectionByLabel(/^thinking\s*level$/i);
-      const thBox = thLevelBox || $('[class*="thinking" i], [data-test-id*="thinking" i]', panel) ||
-        findSettingsSectionByLabel(/^thinking(?:\s*mode|\s*budget)?$/i);
+      const thCtrlSel = 'mat-select, [role="combobox"], select, mat-button-toggle, mat-slide-toggle, [role="switch"], input[type="range"], input[type="number"], button[aria-haspopup]';
+      const findTaggedTh = sel => {
+        const list = $$(sel, panel);
+        for (let i = 0; i < list.length; i++) {
+          let cur = list[i];
+          for (let up = 0; up < 4 && cur && cur !== panel; up++, cur = cur.parentElement) {
+            if (cur.getBoundingClientRect().height > 260) break;
+            if (cur.querySelector(thCtrlSel)) return cur;
+          }
+        }
+        return null;
+      };
+      const thLevelBox = findTaggedTh('[class*="thinking-level" i], [data-test-id*="thinking-level" i]') ||
+        findSettingsSectionByLabel(/^thinking\s*level$/i, thCtrlSel);
+      const thBox = thLevelBox || findTaggedTh('[class*="thinking" i], [data-test-id*="thinking" i]') ||
+        findSettingsSectionByLabel(/^thinking(?:\s*mode|\s*budget)?$/i, thCtrlSel);
 
       if (thBox) {
         const sel = $('mat-select, [role="combobox"], select, button[aria-haspopup="listbox"], button[aria-haspopup="menu"], button[aria-haspopup="true"]', thBox);
         if (sel && isVis(sel)) {
           thinking.supported = true;
           thinking.levelSelect = sel;
-          thinking.levelText = cleanUiText(sel);
+          thinking.levelText = readSelectDisplayText(sel);
+          thinking.inlineOpts = readInlineSelectOptions(sel);
         }
         const tBtns = $$('mat-button-toggle button, [role="radio"], .mat-button-toggle-button', thBox).filter(isVis);
         if (tBtns.length >= 2) {
@@ -2226,8 +2354,8 @@
           thinking.switchEl = sw;
           thinking.switchOn = sw.getAttribute('aria-checked') === 'true' || !!sw.checked;
         }
-        const bBox = $('[class*="thinking-budget" i], [data-test-id*="thinking-budget" i]', panel) ||
-          findSettingsSectionByLabel(/^thinking\s*budget$/i) || thBox;
+        const bBox = findTaggedTh('[class*="thinking-budget" i], [data-test-id*="thinking-budget" i]') ||
+          findSettingsSectionByLabel(/^thinking\s*budget$/i, 'input[type="number"], input[type="range"]') || thBox;
         const bInp = $('input[type="number"], input[type="range"]', bBox);
         if (bInp && bInp !== temp.numEl && bInp !== temp.rngEl) {
           thinking.supported = true;
@@ -2277,11 +2405,15 @@
   function getSavedCtrlSnapshot(cid = getChatId()) {
     const c = CTRL_CACHE.byChat[cid] || CTRL_CACHE.last || null;
     if (!c) return null;
-    const mk = modelCacheKey(c.modelName);
+    const cleanModel = sanitizeModelDisplayName(c.modelName);
+    let cleanTh = String(c.thinkingLevel || '').trim();
+    const mTh = cleanTh.match(/^(Extra\s*High|Very\s*High|High|Medium|Low|Minimal|Off|None)/i);
+    if (mTh) cleanTh = mTh[1].replace(/\s+/g, ' ').trim();
+    const mk = modelCacheKey(cleanModel);
     const mOpts = (mk && CTRL_CACHE.byModel[mk] && Array.isArray(CTRL_CACHE.byModel[mk].thinkingOpts) && CTRL_CACHE.byModel[mk].thinkingOpts.length)
       ? CTRL_CACHE.byModel[mk].thinkingOpts
       : (Array.isArray(c.thinkingOpts) ? c.thinkingOpts : []);
-    return Object.assign({}, c, { thinkingOpts: mOpts });
+    return Object.assign({}, c, { modelName: cleanModel, thinkingLevel: cleanTh, thinkingOpts: mOpts });
   }
 
   function saveCtrlSnapshot(st, extraOpts = null) {
@@ -2296,9 +2428,12 @@
       next.modelName = st.modelName;
     }
     const mk = modelCacheKey(next.modelName);
-    if (Array.isArray(extraOpts) && extraOpts.length) {
-      next.thinkingOpts = extraOpts.slice();
-      if (mk) CTRL_CACHE.byModel[mk] = { thinkingOpts: extraOpts.slice(), ts: Date.now() };
+    const autoOpts = (Array.isArray(extraOpts) && extraOpts.length)
+      ? extraOpts
+      : (st.panelMounted && st.thinking.inlineOpts && st.thinking.inlineOpts.length ? st.thinking.inlineOpts : null);
+    if (autoOpts && autoOpts.length) {
+      next.thinkingOpts = autoOpts.slice();
+      if (mk) CTRL_CACHE.byModel[mk] = { thinkingOpts: autoOpts.slice(), ts: Date.now() };
       changed = true;
     } else if (st.panelMounted && st.thinking.levelButtons && st.thinking.levelButtons.length) {
       const btnLbls = st.thinking.levelButtons.map(b => b.label).filter(Boolean);
@@ -2371,13 +2506,25 @@
       try {
         const st = inspectStudioControls();
         if (st.modelName && st.modelName !== prevModel) {
-          saveCtrlSnapshot(st);
-          cachedThinkingModel = st.modelName;
-          const mk = modelCacheKey(st.modelName);
-          cachedThinkingOpts = (mk && CTRL_CACHE.byModel[mk] && CTRL_CACHE.byModel[mk].thinkingOpts) || [];
+          const pickedName = st.modelName;
           clearInterval(modelWatchTimer);
           modelWatchTimer = 0;
-          toast(`✓ Đã tự nhớ Model: ${st.modelName}`);
+          // Chờ Angular dựng xong thanh Temperature & Thinking cho Model mới rồi mới lưu snapshot
+          const snapNow = () => {
+            try {
+              const sFresh = inspectStudioControls();
+              saveCtrlSnapshot(sFresh);
+              cachedThinkingModel = sFresh.modelName || pickedName;
+              const mk = modelCacheKey(cachedThinkingModel);
+              cachedThinkingOpts = (sFresh.thinking.inlineOpts && sFresh.thinking.inlineOpts.length)
+                ? sFresh.thinking.inlineOpts.slice()
+                : ((mk && CTRL_CACHE.byModel[mk] && CTRL_CACHE.byModel[mk].thinkingOpts) || []);
+            } catch (e) {}
+          };
+          snapNow();
+          setTimeout(snapNow, 700);
+          setTimeout(snapNow, 1800);
+          toast(`✓ Đã tự nhớ Model: ${pickedName}`);
         }
       } catch (e) {}
     }, 800);
@@ -2525,12 +2672,14 @@
   async function pickDropdownOption(selectEl, targetText) {
     if (!selectEl) return { ok: false, available: [] };
 
-    if (selectEl.tagName === 'SELECT') {
-      const opts = Array.from(selectEl.options).map(o => ({ el: o, label: o.textContent.trim(), key: normOptionKey(o.textContent) }));
+    const nativeSel = selectEl.tagName === 'SELECT' ? selectEl : selectEl.querySelector('select');
+    if (nativeSel && nativeSel.options && nativeSel.options.length) {
+      const opts = Array.from(nativeSel.options).map(o => ({ el: o, label: o.textContent.trim(), key: normOptionKey(o.textContent) }));
       const hit = matchOptionByLabel(opts, targetText);
       if (hit) {
-        selectEl.value = hit.el.value;
-        selectEl.dispatchEvent(new Event('change', { bubbles: true }));
+        nativeSel.value = hit.el.value;
+        nativeSel.dispatchEvent(new Event('input', { bubbles: true }));
+        nativeSel.dispatchEvent(new Event('change', { bubbles: true }));
         return { ok: true, available: opts.map(x => x.label), pickedLabel: hit.label };
       }
       return { ok: false, available: opts.map(x => x.label) };
@@ -2579,9 +2728,8 @@
 
   async function readDropdownOptions(selectEl) {
     if (!selectEl) return [];
-    if (selectEl.tagName === 'SELECT') {
-      return Array.from(selectEl.options).map(o => o.textContent.trim()).filter(Boolean);
-    }
+    const inline = readInlineSelectOptions(selectEl);
+    if (inline.length) return inline;
     return await withModalSteppedAside(async () => {
       closeOpenOverlays();
       await sleep(50);
