@@ -1,0 +1,13 @@
+{
+  "items": [
+    {
+      "id": "2026-12-prompt-studio-v240",
+      "title": "Prompt Studio v2.4.0: Nút mở thanh menu trái & Freeze siêu nhanh!",
+      "body": "Chào mọi người! Từ bản v2.4.0, AI Studio Prompt Studio đã có:\n• Nút mở gọn ngay trong thanh menu bên trái của Google AI Studio (có thể chuyển lại nút nổi ở Tab Điều khiển).\n• Lõi Freeze System Prompt siêu nhanh: không phá khung nhập, tự bỏ qua prompt ngắn (<12k chữ), mở sửa tạm 1 chạm & đóng băng lại ngay.\n• Tự động cập nhật, nhận Tin từ tác giả và vá nóng CSS trực tiếp qua GitHub.",
+      "date": "2026-12-11",
+      "until": "2027-06-30",
+      "url": "https://github.com/CielHaka/promt_studio",
+      "linkLabel": "Xem kho GitHub ↗"
+    }
+  ]
+}
