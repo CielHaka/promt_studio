@@ -2,7 +2,7 @@
 // @name         🧰 AI Studio Prompt Studio
 // @author       @Mèo-xù
 // @namespace    https://aistudio.google.com/
-// @version      2.4.0
+// @version      2.4.1
 // @updateURL    https://raw.githubusercontent.com/CielHaka/promt_studio/main/prompt-studio.user.js
 // @downloadURL  https://raw.githubusercontent.com/CielHaka/promt_studio/main/prompt-studio.user.js
 // @description  Tiện ích độc lập cho Google AI Studio: Nút mở gọn trong thanh menu trái, Freeze System Prompt siêu nhanh không phá layout, Turbo Render >300k–500k token, Mèo PiP + Âm nền giữ tab, Chuông báo 3 kiểu, Worker nén rác & tách Lorebook, Hàng đợi lệnh ĐẦU/CUỐI, Tin từ tác giả & Tự động cập nhật GitHub.
@@ -25,7 +25,7 @@
   if (window.__AISTUDIO_PROMPT_STUDIO_ACTIVE__) return;
   window.__AISTUDIO_PROMPT_STUDIO_ACTIVE__ = true;
 
-  const APP_VER = '2.4.0';
+  const APP_VER = '2.4.1';
   const GH_BASE = 'https://raw.githubusercontent.com/CielHaka/promt_studio/main/';
   const GH_SCRIPT_URL = GH_BASE + 'prompt-studio.user.js';
   const GH_ANN_URL = GH_BASE + 'tin.json';
@@ -38,6 +38,7 @@
   const LS_SHEET_CMDS = 'sph_sheet_cmds_v11';
   const LS_LOCAL_CMDS = 'sph_local_cmds_v11';
   const LS_CMD_QUEUE = 'sph_cmd_queue_v22';
+  const LS_CTRL_CACHE = 'sph_ctrl_cache_v1';
 
   /* ======================== 1. LƯU TRỮ NHẸ + INDEXEDDB CHO PROMPT KHỔNG LỒ ======================== */
   const Store = {
@@ -826,8 +827,11 @@
         el('button', {
           class: 'sph-btn xs del', type: 'button',
           onclick: () => {
+            const curId = TASK.id;
             TASK.abort = true;
-            toast('⏹ Đang dừng tác vụ...');
+            failTask(curId, 'Đã dừng tác vụ', false);
+            applyPerfAttrs();
+            toast('⏹ Đã dừng tác vụ!');
           }
         }, '⏹ Dừng')
       )
@@ -2095,7 +2099,7 @@
 
   function isModelPickerOverlayOpen() {
     const hits = $$(
-      '.cdk-overlay-container ms-model-carousel, .cdk-overlay-container [class*="model-selector" i], .cdk-overlay-container [class*="model-list" i], .cdk-overlay-container [role="dialog"], .cdk-overlay-container [role="listbox"], .cdk-overlay-container [role="menu"], ms-model-selector-v3 [class*="drawer" i], ms-model-selector-v4 [class*="drawer" i]'
+      '.cdk-overlay-container ms-model-carousel, .cdk-overlay-container [class*="model-selector" i], .cdk-overlay-container [class*="model-list" i], .cdk-overlay-container [role="dialog"], .cdk-overlay-container [role="listbox"], .cdk-overlay-container [role="menu"], ms-model-selector-v3 [class*="drawer" i], ms-model-selector-v4 [class*="drawer" i], [class*="model-selector-drawer" i], [class*="model-picker" i], ms-model-selector-modal'
     ).filter(n => !n.closest('[data-sph]') && isVis(n));
     return hits.some(n => {
       const r = n.getBoundingClientRect();
@@ -2247,26 +2251,166 @@
     return true;
   }
 
-  async function ensureRunPanelMounted(maxWaitMs = 30000, taskId = 0) {
-    let st = inspectStudioControls();
-    if (st.panelMounted) return st;
-    document.documentElement.setAttribute('data-sph-freeze', '1');
-    document.documentElement.setAttribute('data-sph-sys-unlocked', '0');
-    const btn = findRunSettingsBtn();
-    const t0 = Date.now();
-    if (btn) {
-      if (taskId) updateTask(taskId, 'Đang mở bảng Run Settings (có thể sang app khác đợi chuông)...');
-      fireFullClick(btn);
-      while (Date.now() - t0 < maxWaitMs) {
-        if (TASK.abort) break;
-        await sleep(160);
-        st = inspectStudioControls();
-        if (st.panelMounted) break;
+  /* ----- TỰ LƯU & KHÔI PHỤC MODEL · THINKING · TEMPERATURE THEO PHÒNG CHAT ----- */
+  const CTRL_CACHE = (() => {
+    const raw = Store.get(LS_CTRL_CACHE, null);
+    return {
+      byChat: (raw && raw.byChat && typeof raw.byChat === 'object') ? raw.byChat : {},
+      byModel: (raw && raw.byModel && typeof raw.byModel === 'object') ? raw.byModel : {},
+      last: (raw && raw.last && typeof raw.last === 'object') ? raw.last : null
+    };
+  })();
+
+  function pruneAndSaveCtrlCache() {
+    const keys = Object.keys(CTRL_CACHE.byChat);
+    if (keys.length > 60) {
+      keys.sort((a, b) => ((CTRL_CACHE.byChat[b] && CTRL_CACHE.byChat[b].ts) || 0) - ((CTRL_CACHE.byChat[a] && CTRL_CACHE.byChat[a].ts) || 0));
+      for (let i = 60; i < keys.length; i++) delete CTRL_CACHE.byChat[keys[i]];
+    }
+    Store.set(LS_CTRL_CACHE, CTRL_CACHE);
+  }
+
+  function modelCacheKey(name) {
+    return String(name || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  }
+
+  function getSavedCtrlSnapshot(cid = getChatId()) {
+    const c = CTRL_CACHE.byChat[cid] || CTRL_CACHE.last || null;
+    if (!c) return null;
+    const mk = modelCacheKey(c.modelName);
+    const mOpts = (mk && CTRL_CACHE.byModel[mk] && Array.isArray(CTRL_CACHE.byModel[mk].thinkingOpts) && CTRL_CACHE.byModel[mk].thinkingOpts.length)
+      ? CTRL_CACHE.byModel[mk].thinkingOpts
+      : (Array.isArray(c.thinkingOpts) ? c.thinkingOpts : []);
+    return Object.assign({}, c, { thinkingOpts: mOpts });
+  }
+
+  function saveCtrlSnapshot(st, extraOpts = null) {
+    if (!st) return;
+    const cid = getChatId();
+    const prev = CTRL_CACHE.byChat[cid] || CTRL_CACHE.last || {};
+    const next = Object.assign({}, prev);
+    let changed = false;
+
+    if (st.modelName) {
+      if (next.modelName !== st.modelName) changed = true;
+      next.modelName = st.modelName;
+    }
+    const mk = modelCacheKey(next.modelName);
+    if (Array.isArray(extraOpts) && extraOpts.length) {
+      next.thinkingOpts = extraOpts.slice();
+      if (mk) CTRL_CACHE.byModel[mk] = { thinkingOpts: extraOpts.slice(), ts: Date.now() };
+      changed = true;
+    } else if (st.panelMounted && st.thinking.levelButtons && st.thinking.levelButtons.length) {
+      const btnLbls = st.thinking.levelButtons.map(b => b.label).filter(Boolean);
+      if (btnLbls.length) {
+        next.thinkingOpts = btnLbls;
+        if (mk) CTRL_CACHE.byModel[mk] = { thinkingOpts: btnLbls, ts: Date.now() };
+        changed = true;
       }
     }
-    scheduleBannerSync();
-    document.documentElement.setAttribute('data-sph-freeze', prevFreeze ? '1' : '0');
-    return inspectStudioControls();
+
+    if (st.panelMounted) {
+      const activeBtn = (st.thinking.levelButtons || []).find(b => b.active);
+      const lvl = st.thinking.levelText || (activeBtn ? activeBtn.label : '');
+      const hasLevelCtrl = !!(st.thinking.levelSelect || (st.thinking.levelButtons && st.thinking.levelButtons.length));
+      if (next.thinkingSupported !== !!st.thinking.supported) changed = true;
+      next.thinkingSupported = !!st.thinking.supported;
+      if (next.thinkingHasLevel !== hasLevelCtrl) changed = true;
+      next.thinkingHasLevel = hasLevelCtrl;
+      if (lvl && next.thinkingLevel !== lvl) { next.thinkingLevel = lvl; changed = true; }
+      if (next.thinkingSwitchSupported !== !!st.thinking.switchEl) changed = true;
+      next.thinkingSwitchSupported = !!st.thinking.switchEl;
+      if (st.thinking.switchEl && next.thinkingSwitchOn !== !!st.thinking.switchOn) {
+        next.thinkingSwitchOn = !!st.thinking.switchOn;
+        changed = true;
+      }
+      if (next.thinkingBudgetSupported !== !!st.thinking.budgetInp) changed = true;
+      next.thinkingBudgetSupported = !!st.thinking.budgetInp;
+      if (st.thinking.budgetInp) {
+        if (next.thinkingBudgetVal !== st.thinking.budgetVal || next.thinkingBudgetMax !== st.thinking.budgetMax) changed = true;
+        next.thinkingBudgetVal = st.thinking.budgetVal;
+        next.thinkingBudgetMax = st.thinking.budgetMax;
+      }
+      if (next.tempSupported !== !!st.temp.supported) changed = true;
+      next.tempSupported = !!st.temp.supported;
+      if (st.temp.supported) {
+        if (next.tempVal !== st.temp.value) changed = true;
+        next.tempVal = st.temp.value;
+        next.tempMin = st.temp.min;
+        next.tempMax = st.temp.max;
+        next.tempStep = st.temp.step;
+      }
+    }
+
+    if (!next.modelName && !st.panelMounted) return;
+    if (!changed && CTRL_CACHE.byChat[cid]) return;
+    next.ts = Date.now();
+    CTRL_CACHE.byChat[cid] = next;
+    CTRL_CACHE.last = next;
+    pruneAndSaveCtrlCache();
+  }
+
+  let ctrlCaptureTm = 0;
+  function captureCtrlIfVisible() {
+    if (ctrlCaptureTm) return;
+    ctrlCaptureTm = setTimeout(() => {
+      ctrlCaptureTm = 0;
+      try {
+        const st = inspectStudioControls();
+        if (st.panelMounted || st.modelName) saveCtrlSnapshot(st);
+      } catch (e) {}
+    }, 180);
+  }
+
+  let modelWatchTimer = 0;
+  function watchModelChangeAfterPicker(prevModel) {
+    clearInterval(modelWatchTimer);
+    const t0 = Date.now();
+    modelWatchTimer = setInterval(() => {
+      if (Date.now() - t0 > 45000) { clearInterval(modelWatchTimer); modelWatchTimer = 0; return; }
+      try {
+        const st = inspectStudioControls();
+        if (st.modelName && st.modelName !== prevModel) {
+          saveCtrlSnapshot(st);
+          cachedThinkingModel = st.modelName;
+          const mk = modelCacheKey(st.modelName);
+          cachedThinkingOpts = (mk && CTRL_CACHE.byModel[mk] && CTRL_CACHE.byModel[mk].thinkingOpts) || [];
+          clearInterval(modelWatchTimer);
+          modelWatchTimer = 0;
+          toast(`✓ Đã tự nhớ Model: ${st.modelName}`);
+        }
+      } catch (e) {}
+    }, 800);
+  }
+
+  async function ensureRunPanelMounted(maxWaitMs = 20000, taskId = 0) {
+    let st = inspectStudioControls();
+    if (st.panelMounted) {
+      saveCtrlSnapshot(st);
+      return st;
+    }
+    document.documentElement.setAttribute('data-sph-freeze', '1');
+    document.documentElement.setAttribute('data-sph-sys-unlocked', '0');
+    try {
+      const btn = findRunSettingsBtn();
+      const t0 = Date.now();
+      if (btn) {
+        if (taskId) updateTask(taskId, 'Đang mở bảng Run Settings (có thể sang app khác đợi chuông)...');
+        fireFullClick(btn);
+        while (Date.now() - t0 < maxWaitMs) {
+          if (TASK.abort) break;
+          await sleep(90);
+          st = inspectStudioControls();
+          if (st.panelMounted) break;
+        }
+      }
+      st = inspectStudioControls();
+      if (st.panelMounted) saveCtrlSnapshot(st);
+      return st;
+    } finally {
+      applyPerfAttrs();
+      scheduleBannerSync(40);
+    }
   }
 
   /* ----- CHỌN MỤC TRONG DROPDOWN (CHỜ TỚI 6 GIÂY CHỊU >300K TOKEN) ----- */
@@ -3058,58 +3202,87 @@
         )
       ));
 
-      // 3. Model hiện tại + Đổi nhanh (tự đợi mở & reo chuông!)
+      if (st.panelMounted || st.modelName) saveCtrlSnapshot(st);
+      const savedSnap = getSavedCtrlSnapshot();
+      const effModelName = st.modelName || (savedSnap && savedSnap.modelName) || '';
+      const effMk = modelCacheKey(effModelName);
+      if (effModelName && effModelName !== cachedThinkingModel) {
+        cachedThinkingModel = effModelName;
+        cachedThinkingOpts = (effMk && CTRL_CACHE.byModel[effMk] && CTRL_CACHE.byModel[effMk].thinkingOpts)
+          || (savedSnap && savedSnap.thinkingOpts)
+          || [];
+      } else if (!cachedThinkingOpts.length && savedSnap && savedSnap.thinkingOpts && savedSnap.thinkingOpts.length) {
+        cachedThinkingOpts = savedSnap.thinkingOpts.slice();
+      }
+
+      // 3. Model hiện tại + Đổi nhanh (tự lưu & tự mở có chống treo)
       body.append(el('div', { class: 'sph-sec' },
         el('div', { class: 'sph-sec-t' },
           el('span', {}, '🤖 Model đang dùng'),
-          el('button', {
-            class: 'sph-btn sm', type: 'button',
-            onclick: async () => {
-              const tid = beginTask('Đang đồng bộ Run Settings', 'Chờ mở thanh bên & đọc Thinking...');
-              await ensureRunPanelMounted(30000, tid);
-              if (TASK.abort) { failTask(tid, 'Đã hủy đồng bộ', false); return; }
-              const st2 = inspectStudioControls();
-              cachedThinkingModel = st2.modelName;
-              if (st2.thinking.levelSelect) {
-                updateTask(tid, 'Đang đọc danh sách mức Thinking...');
-                cachedThinkingOpts = await readDropdownOptions(st2.thinking.levelSelect);
+          el('div', { style: 'display:flex;gap:5px;align-items:center;' },
+            effModelName ? el('span', { class: 'sph-pill', style: 'font-size:9.5px;padding:2px 6px;' }, st.panelMounted ? '● Trực tiếp' : '💾 Đã nhớ') : null,
+            el('button', {
+              class: 'sph-btn sm', type: 'button',
+              onclick: async () => {
+                const tid = beginTask('Đang đồng bộ Run Settings', 'Chờ mở thanh bên & đọc Thinking...');
+                try {
+                  await ensureRunPanelMounted(20000, tid);
+                  if (TASK.abort) return;
+                  const st2 = inspectStudioControls();
+                  cachedThinkingModel = st2.modelName;
+                  let opts = [];
+                  if (st2.thinking.levelSelect) {
+                    updateTask(tid, 'Đang đọc danh sách mức Thinking...');
+                    opts = await readDropdownOptions(st2.thinking.levelSelect);
+                    if (opts.length) cachedThinkingOpts = opts;
+                  }
+                  saveCtrlSnapshot(st2, opts.length ? opts : null);
+                  finishTask(tid, `Đã đồng bộ: ${st2.modelName || 'Run Settings'}`, true);
+                  if (modalEl) renderAll();
+                  toast('✓ Đã đồng bộ & lưu Model + Thinking!');
+                } catch (err) {
+                  failTask(tid, 'Lỗi khi đồng bộ');
+                  toast('⚠️ Lỗi đồng bộ: ' + (err && err.message || err));
+                }
               }
-              finishTask(tid, `Đã đồng bộ: ${st2.modelName || 'Run Settings'}`, true);
-              if (modalEl) renderAll();
-              toast('✓ Đã đồng bộ Model & Thinking!');
-            }
-          }, '🔄 Đồng bộ')
+            }, '🔄 Đồng bộ')
+          )
         ),
         el('div', { class: 'sph-stat' },
-          el('b', {}, st.modelName || (st.panelMounted ? 'Chưa nhận diện tên Model' : 'Chưa mở bảng Run Settings — bấm “🔄 Đồng bộ” hoặc “🔀 Chọn / Đổi Model”'))
+          el('b', {}, effModelName || (st.panelMounted ? 'Chưa nhận diện tên Model' : 'Chưa có dữ liệu lưu — bấm “🔄 Đồng bộ” 1 lần để tự nhớ cho phòng chat này'))
         ),
         el('div', { class: 'sph-row' },
           el('button', {
             class: 'sph-btn pri', type: 'button',
             onclick: async () => {
+              const prevModel = effModelName;
               closeModal();
-              const tid = beginTask('Đang mở bảng Chọn Model', 'Có thể sang app khác — mở xong sẽ kêu chuông!');
-              document.documentElement.setAttribute('data-sph-freeze', '1');
-              await yieldUI();
-              const s2 = await ensureRunPanelMounted(30000, tid);
-              if (TASK.abort) { failTask(tid, 'Đã hủy', false); return; }
-              if (!s2.modelBtn) {
-                failTask(tid, 'Không tìm thấy nút Model');
-                toast('Không thấy nút chọn Model — thử bấm “⚙️ Mở/Đóng thanh bên”!');
-                return;
+              const tid = beginTask('Đang mở bảng Chọn Model', 'Đang mở thanh Run Settings...');
+              try {
+                await yieldUI();
+                const s2 = await ensureRunPanelMounted(20000, tid);
+                if (TASK.abort) return;
+                if (!s2.modelBtn) {
+                  failTask(tid, 'Không tìm thấy nút Model');
+                  toast('Không thấy nút chọn Model — thử bấm “⚙️ Mở/Đóng thanh bên”!');
+                  return;
+                }
+                updateTask(tid, 'Đã mở thanh bên — đang bung danh sách Model...');
+                fireFullClick(s2.modelBtn);
+                // Đợi danh sách Model bung lên (tối đa 5 giây để không bao giờ bị treo nếu GGAI đổi class)
+                const tStart = Date.now();
+                while (Date.now() - tStart < 5000) {
+                  if (TASK.abort) return;
+                  if (isModelPickerOverlayOpen()) break;
+                  await sleep(140);
+                }
+                watchModelChangeAfterPicker(prevModel);
+                finishTask(tid, 'Đã mở sẵn bảng Chọn Model!', true);
+                toast('🔔 Đã mở bảng Chọn Model!');
+              } catch (err) {
+                failTask(tid, 'Lỗi khi mở bảng Model');
+                toast('⚠️ Lỗi mở bảng Model: ' + (err && err.message || err));
               }
-              cachedThinkingOpts = [];
-              updateTask(tid, 'Đã mở thanh bên — đang bung danh sách Model...');
-              fireFullClick(s2.modelBtn);
-              // Đợi bảng chọn Model thực sự bung lên (tối đa 15 giây) rồi mới reo chuông!
-              const tStart = Date.now();
-              while (Date.now() - tStart < 15000) {
-                if (TASK.abort) { failTask(tid, 'Đã hủy', false); return; }
-                if (isModelPickerOverlayOpen()) break;
-                await sleep(180);
-              }
-              finishTask(tid, 'Đã mở sẵn bảng Chọn Model!', true);
-              toast('🔔 Đã mở bảng Chọn Model!');
             }
           }, '🔀 Chọn / Đổi Model'),
           el('button', {
@@ -3126,92 +3299,171 @@
                 return;
               }
               const tid = beginTask('Đang mở thanh Run Settings', 'Có thể chuyển app — mở xong sẽ báo chuông!');
-              await yieldUI();
-              await ensureRunPanelMounted(30000, tid);
-              if (TASK.abort) { failTask(tid, 'Đã hủy', false); return; }
-              syncFreezeBanner();
-              finishTask(tid, 'Đã mở thanh Run Settings!', true);
-              toast('🔔 Đã mở thanh Run Settings!');
+              try {
+                await yieldUI();
+                const s2 = await ensureRunPanelMounted(20000, tid);
+                if (TASK.abort) return;
+                syncFreezeBanner();
+                if (s2 && s2.panelMounted) {
+                  saveCtrlSnapshot(s2);
+                  finishTask(tid, 'Đã mở thanh Run Settings!', true);
+                  toast('🔔 Đã mở thanh Run Settings!');
+                } else {
+                  failTask(tid, 'Thanh bên chưa phản hồi');
+                  toast('⚠️ Thanh Run Settings chưa mở kịp — thử bấm lại nhé!');
+                }
+              } catch (err) {
+                failTask(tid, 'Lỗi khi mở thanh bên');
+                toast('⚠️ Lỗi mở thanh bên: ' + (err && err.message || err));
+              }
             }
           }, '⚙️ Mở/Đóng thanh bên')
         )
       ));
 
-      // 4. Thinking
+      // 4. Thinking (hiện sẵn nút từ bản đã nhớ ngay cả khi thanh Run Settings đang đóng!)
+      const activeLiveBtn = (st.thinking.levelButtons || []).find(b => b.active);
+      const effThLevel = (st.panelMounted ? (st.thinking.levelText || (activeLiveBtn && activeLiveBtn.label)) : '')
+        || (savedSnap && savedSnap.thinkingLevel)
+        || '';
+      const effThSupported = st.panelMounted
+        ? st.thinking.supported
+        : !!(savedSnap ? (savedSnap.thinkingSupported !== false) : true);
+
       const thSec = el('div', { class: 'sph-sec' },
         el('div', { class: 'sph-sec-t' },
           el('span', {}, '🧠 Chỉnh Thinking nhanh'),
-          st.thinking.levelText ? el('span', { class: 'sph-pill' }, st.thinking.levelText) : null
+          effThLevel ? el('span', { class: 'sph-pill' }, effThLevel) : null
         )
       );
-      if (!st.panelMounted) {
-        thSec.append(el('p', { class: 'sph-hint' }, 'Bấm “🔄 Đồng bộ” ở trên để nạp các mức Thinking thực tế của model hiện tại.'));
-      } else if (!st.thinking.supported) {
+
+      const applyThinkingLevelSmart = async lbl => {
+        const tid = beginTask(`Đổi Thinking → ${lbl}`, 'Đang mở Run Settings & đổi Thinking...');
+        try {
+          const liveSt = await ensureRunPanelMounted(20000, tid);
+          if (TASK.abort) return;
+          if (liveSt.thinking.levelButtons && liveSt.thinking.levelButtons.length) {
+            const hitBtn = liveSt.thinking.levelButtons.find(b => normOptionKey(b.label) === normOptionKey(lbl));
+            if (hitBtn) {
+              fireFullClick(hitBtn.el);
+              await sleep(160);
+              const afterSt = inspectStudioControls();
+              saveCtrlSnapshot(afterSt);
+              finishTask(tid, `Thinking → ${hitBtn.label}`, true);
+              toast(`🧠 Đã đổi Thinking → ${hitBtn.label}`);
+              if (modalEl) renderAll();
+              return;
+            }
+          }
+          const sel = liveSt.thinking.levelSelect;
+          if (!sel) {
+            failTask(tid, 'Không thấy menu Thinking');
+            toast('Model hiện tại không có menu chọn mức Thinking!');
+            return;
+          }
+          const res = await pickDropdownOption(sel, lbl);
+          if (TASK.abort) return;
+          if (res.available && res.available.length) {
+            cachedThinkingOpts = res.available;
+            cachedThinkingModel = liveSt.modelName;
+          }
+          const afterSt = inspectStudioControls();
+          saveCtrlSnapshot(afterSt, (res.available && res.available.length) ? res.available : null);
+          if (res.ok) {
+            if (!afterSt.thinking.levelText && (res.pickedLabel || lbl)) {
+              const cidNow = getChatId();
+              if (CTRL_CACHE.byChat[cidNow]) {
+                CTRL_CACHE.byChat[cidNow].thinkingLevel = res.pickedLabel || lbl;
+                CTRL_CACHE.last = CTRL_CACHE.byChat[cidNow];
+                pruneAndSaveCtrlCache();
+              }
+            }
+            finishTask(tid, `Thinking → ${res.pickedLabel || lbl}`, true);
+            toast(`🧠 Đã đổi Thinking → ${res.pickedLabel || lbl}`);
+            if (modalEl) renderAll();
+          } else if (res.available && res.available.length) {
+            failTask(tid, `Model có: ${res.available.join(', ')}`, false);
+            if (modalEl) renderAll();
+            toast(`Model này chỉ có: ${res.available.join(' · ')} (đã cập nhật nút!)`, 3600);
+          } else {
+            failTask(tid, 'Menu Thinking mở quá chậm');
+            toast('Menu Thinking mở quá chậm — bấm thử lại 1 lần nữa nhé!');
+          }
+        } catch (err) {
+          failTask(tid, 'Lỗi đổi Thinking');
+          toast('⚠️ Lỗi đổi Thinking: ' + (err && err.message || err));
+        }
+      };
+
+      if (!effThSupported) {
         thSec.append(el('p', { class: 'sph-hint' }, 'Model hiện tại không hiển thị mục chỉnh Thinking.'));
       } else {
-        if (st.thinking.levelButtons.length) {
+        if (st.panelMounted && st.thinking.levelButtons.length) {
           thSec.append(el('div', { class: 'sph-row' },
             ...st.thinking.levelButtons.map(b => el('button', {
               class: 'sph-btn sm' + (b.active ? ' pri' : ''), style: 'flex:1;', type: 'button',
               onclick: async () => {
                 fireFullClick(b.el);
                 await sleep(150);
+                saveCtrlSnapshot(inspectStudioControls());
                 playBell('step');
                 renderAll();
                 toast(`🧠 Đã chuyển Thinking → ${b.label}`);
               }
             }, b.label))
           ));
-        }
-        if (st.thinking.levelSelect) {
-          const opts = cachedThinkingOpts.length ? cachedThinkingOpts : getDefaultThinkingLevels(st.modelName);
-          const curKey = normOptionKey(st.thinking.levelText);
+        } else if ((st.panelMounted && st.thinking.levelSelect) || (!st.panelMounted && (!savedSnap || savedSnap.thinkingHasLevel !== false))) {
+          const opts = cachedThinkingOpts.length ? cachedThinkingOpts : getDefaultThinkingLevels(effModelName);
+          const curKey = normOptionKey(effThLevel);
           thSec.append(el('div', { class: 'sph-row' },
             ...opts.map(lbl => {
               const isAct = curKey && (curKey === normOptionKey(lbl) || curKey.startsWith(normOptionKey(lbl) + ' '));
               return el('button', {
                 class: 'sph-btn sm' + (isAct ? ' pri' : ''), style: 'flex:1;', type: 'button',
-                onclick: async () => {
-                  const tid = beginTask(`Đổi Thinking → ${lbl}`, 'Đang mở menu chọn Thinking...');
-                  const liveSt = await ensureRunPanelMounted(30000, tid);
-                  const sel = liveSt.thinking.levelSelect;
-                  if (!sel) { failTask(tid, 'Không thấy menu Thinking'); toast('Không tìm thấy menu Thinking trên thanh bên!'); return; }
-                  const res = await pickDropdownOption(sel, lbl);
-                  if (res.available && res.available.length) {
-                    cachedThinkingOpts = res.available;
-                    cachedThinkingModel = liveSt.modelName;
-                  }
-                  if (res.ok) {
-                    finishTask(tid, `Thinking → ${res.pickedLabel || lbl}`, true);
-                    toast(`🧠 Đã đổi Thinking → ${res.pickedLabel || lbl}`);
-                    if (modalEl) renderAll();
-                  } else if (res.available && res.available.length) {
-                    failTask(tid, `Model có: ${res.available.join(', ')}`, false);
-                    if (modalEl) renderAll();
-                    toast(`Model này chỉ có: ${res.available.join(' · ')} (đã cập nhật nút!)`, 3600);
-                  } else {
-                    failTask(tid, 'Menu Thinking mở quá chậm');
-                    toast('Menu Thinking mở quá chậm — bấm thử lại 1 lần nữa nhé!');
-                  }
-                }
+                onclick: () => applyThinkingLevelSmart(lbl)
               }, lbl);
             })
           ));
+          if (!st.panelMounted) {
+            thSec.append(el('p', { class: 'sph-hint' }, 'Bấm thẳng mức muốn dùng — Studio sẽ tự mở thanh bên (đã đóng băng chống đơ) và đổi giúp bạn!'));
+          }
         }
-        if (st.thinking.switchEl) {
+        if (st.panelMounted && st.thinking.switchEl) {
           thSec.append(el('div', { class: 'sph-row' },
             el('button', {
               class: 'sph-btn' + (st.thinking.switchOn ? ' pri' : ''), type: 'button',
               onclick: async () => {
                 fireFullClick(st.thinking.switchEl);
                 await sleep(160);
+                saveCtrlSnapshot(inspectStudioControls());
                 playBell('step');
                 renderAll();
               }
             }, st.thinking.switchOn ? '🧠 Thinking: Đang BẬT (bấm để tắt)' : '🧠 Thinking: Đang TẮT (bấm để bật)')
           ));
+        } else if (!st.panelMounted && savedSnap && savedSnap.thinkingSwitchSupported) {
+          thSec.append(el('div', { class: 'sph-row' },
+            el('button', {
+              class: 'sph-btn' + (savedSnap.thinkingSwitchOn ? ' pri' : ''), type: 'button',
+              onclick: async () => {
+                const tid = beginTask('Đang bật/tắt Thinking', 'Mở thanh bên & gạt công tắc Thinking...');
+                try {
+                  const s2 = await ensureRunPanelMounted(20000, tid);
+                  if (TASK.abort) return;
+                  if (!s2.thinking.switchEl) { failTask(tid, 'Không thấy công tắc Thinking'); return; }
+                  fireFullClick(s2.thinking.switchEl);
+                  await sleep(160);
+                  saveCtrlSnapshot(inspectStudioControls());
+                  finishTask(tid, 'Đã đổi trạng thái Thinking!', true);
+                  if (modalEl) renderAll();
+                } catch (err) {
+                  failTask(tid, 'Lỗi đổi Thinking');
+                }
+              }
+            }, savedSnap.thinkingSwitchOn ? '🧠 Thinking (đã nhớ): Đang BẬT' : '🧠 Thinking (đã nhớ): Đang TẮT')
+          ));
         }
-        if (st.thinking.budgetInp) {
+        if (st.panelMounted && st.thinking.budgetInp) {
           const bLbl = el('span', { class: 'sph-pill' }, `${st.thinking.budgetVal.toLocaleString('vi-VN')} tok`);
           const bRng = el('input', {
             class: 'sph-rng', type: 'range', min: 0, max: st.thinking.budgetMax, step: 512, value: st.thinking.budgetVal,
@@ -3219,6 +3471,7 @@
               const v = parseInt(bRng.value, 10) || 0;
               bLbl.textContent = `${v.toLocaleString('vi-VN')} tok`;
               setNativeInputVal(st.thinking.budgetInp, v);
+              captureCtrlIfVisible();
             }
           });
           thSec.append(
@@ -3227,7 +3480,7 @@
             el('div', { class: 'sph-row' },
               ...[0, 2048, 8192, 16384].filter(x => x <= st.thinking.budgetMax).map(v => el('button', {
                 class: 'sph-btn sm', style: 'flex:1;', type: 'button',
-                onclick: () => { bRng.value = v; bLbl.textContent = `${v.toLocaleString('vi-VN')} tok`; setNativeInputVal(st.thinking.budgetInp, v); }
+                onclick: () => { bRng.value = v; bLbl.textContent = `${v.toLocaleString('vi-VN')} tok`; setNativeInputVal(st.thinking.budgetInp, v); captureCtrlIfVisible(); }
               }, v === 0 ? '0' : `${v / 1024}k`))
             )
           );
@@ -3235,36 +3488,67 @@
       }
       body.append(thSec);
 
-      // 5. Temperature
+      // 5. Temperature (hiện lại giá trị đã nhớ kể cả khi đóng thanh bên)
+      const effTempSupported = st.panelMounted ? st.temp.supported : !!(savedSnap && savedSnap.tempSupported);
+      const effTempVal = st.panelMounted ? st.temp.value : ((savedSnap && typeof savedSnap.tempVal === 'number') ? savedSnap.tempVal : 1.0);
+      const effTempMin = st.panelMounted ? st.temp.min : ((savedSnap && typeof savedSnap.tempMin === 'number') ? savedSnap.tempMin : 0);
+      const effTempMax = st.panelMounted ? st.temp.max : ((savedSnap && typeof savedSnap.tempMax === 'number') ? savedSnap.tempMax : 2);
+      const effTempStep = st.panelMounted ? st.temp.step : ((savedSnap && typeof savedSnap.tempStep === 'number') ? savedSnap.tempStep : 0.05);
+
       const tempSec = el('div', { class: 'sph-sec' },
         el('div', { class: 'sph-sec-t' },
           el('span', {}, '🌡️ Temperature'),
-          st.temp.supported ? el('span', { class: 'sph-pill' }, st.temp.value.toFixed(2)) : null
+          effTempSupported ? el('span', { class: 'sph-pill' }, effTempVal.toFixed(2)) : null
         )
       );
-      if (!st.panelMounted) {
-        tempSec.append(el('p', { class: 'sph-hint' }, 'Tự hiện thanh chỉnh Temperature nếu Model có hỗ trợ (VD: Gemini 3.1 Pro).'));
-      } else if (!st.temp.supported) {
+      if (!st.panelMounted && !effTempSupported) {
+        tempSec.append(el('p', { class: 'sph-hint' }, savedSnap ? 'Model đã lưu không có mục Temperature — tự ẩn.' : 'Tự hiện thanh chỉnh Temperature nếu Model có hỗ trợ (VD: Gemini 3.1 Pro).'));
+      } else if (st.panelMounted && !st.temp.supported) {
         tempSec.append(el('p', { class: 'sph-hint' }, 'Model hiện tại (VD: dòng 4 trở lên) không có mục Temperature — đã tự ẩn.'));
-      } else {
+      } else if (st.panelMounted) {
         const valPill = tempSec.querySelector('.sph-pill');
         const applyTemp = v => {
-          const cl = clamp(Math.round(v * 100) / 100, st.temp.min, st.temp.max);
+          const cl = clamp(Math.round(v * 100) / 100, effTempMin, effTempMax);
           if (valPill) valPill.textContent = cl.toFixed(2);
           tRng.value = cl;
           if (st.temp.rngEl) setNativeInputVal(st.temp.rngEl, cl);
           if (st.temp.numEl) setNativeInputVal(st.temp.numEl, cl);
+          captureCtrlIfVisible();
         };
         const tRng = el('input', {
-          class: 'sph-rng', type: 'range', min: st.temp.min, max: st.temp.max, step: st.temp.step, value: st.temp.value,
+          class: 'sph-rng', type: 'range', min: effTempMin, max: effTempMax, step: effTempStep, value: effTempVal,
           oninput: () => applyTemp(parseFloat(tRng.value) || 0)
         });
         tempSec.append(
           tRng,
           el('div', { class: 'sph-row' },
-            ...[0.3, 0.7, 1.0, 1.2, 1.5].filter(v => v >= st.temp.min && v <= st.temp.max).map(v => el('button', {
-              class: 'sph-btn sm' + (Math.abs(st.temp.value - v) < 0.03 ? ' pri' : ''), style: 'flex:1;', type: 'button',
+            ...[0.3, 0.7, 1.0, 1.2, 1.5].filter(v => v >= effTempMin && v <= effTempMax).map(v => el('button', {
+              class: 'sph-btn sm' + (Math.abs(effTempVal - v) < 0.03 ? ' pri' : ''), style: 'flex:1;', type: 'button',
               onclick: () => { applyTemp(v); toast(`🌡️ Temperature → ${v.toFixed(1)}`); }
+            }, v.toFixed(1)))
+          )
+        );
+      } else {
+        tempSec.append(
+          el('div', { class: 'sph-row' },
+            ...[0.3, 0.7, 1.0, 1.2, 1.5].filter(v => v >= effTempMin && v <= effTempMax).map(v => el('button', {
+              class: 'sph-btn sm' + (Math.abs(effTempVal - v) < 0.03 ? ' pri' : ''), style: 'flex:1;', type: 'button',
+              onclick: async () => {
+                const tid = beginTask(`Đổi Temperature → ${v.toFixed(1)}`, 'Đang mở Run Settings...');
+                try {
+                  const s2 = await ensureRunPanelMounted(20000, tid);
+                  if (TASK.abort) return;
+                  if (!s2.temp.supported) { failTask(tid, 'Model không hỗ trợ Temperature'); return; }
+                  if (s2.temp.rngEl) setNativeInputVal(s2.temp.rngEl, v);
+                  if (s2.temp.numEl) setNativeInputVal(s2.temp.numEl, v);
+                  saveCtrlSnapshot(inspectStudioControls());
+                  finishTask(tid, `Temperature → ${v.toFixed(1)}`, true);
+                  toast(`🌡️ Temperature → ${v.toFixed(1)}`);
+                  if (modalEl) renderAll();
+                } catch (err) {
+                  failTask(tid, 'Lỗi đổi Temperature');
+                }
+              }
             }, v.toFixed(1)))
           )
         );
@@ -4288,6 +4572,7 @@
           obsTm = 0;
           syncFreezeBanner();
           syncLaunchButtons();
+          captureCtrlIfVisible();
         }, 65);
       });
       mo.observe(document.body, { childList: true, subtree: true });
@@ -4317,7 +4602,7 @@
       initGitHubSync();
       if (CFG.sheetUrl && !SHEET_CMDS.length) syncSheetCmds(true);
     }, 1200);
-    setTimeout(syncLaunchButtons, 3200);
+    setTimeout(() => { syncLaunchButtons(); captureCtrlIfVisible(); }, 3200);
   }
 
   if (document.body) boot();
