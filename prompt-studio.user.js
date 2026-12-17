@@ -2,7 +2,7 @@
 // @name         🧰 AI Studio Prompt Studio
 // @author       @Mèo-xù
 // @namespace    https://aistudio.google.com/
-// @version      2.4.2
+// @version      2.5.0
 // @updateURL    https://raw.githubusercontent.com/CielHaka/promt_studio/main/prompt-studio.user.js
 // @downloadURL  https://raw.githubusercontent.com/CielHaka/promt_studio/main/prompt-studio.user.js
 // @description  Tiện ích độc lập cho Google AI Studio: Nút mở gọn trong thanh menu trái, Freeze System Prompt siêu nhanh không phá layout, Turbo Render >300k–500k token, Mèo PiP + Âm nền giữ tab, Chuông báo 3 kiểu, Worker nén rác & tách Lorebook, Hàng đợi lệnh ĐẦU/CUỐI, Tin từ tác giả & Tự động cập nhật GitHub.
@@ -11,6 +11,7 @@
 // @noframes
 // @grant        GM_getValue
 // @grant        GM_setValue
+// @grant        GM_deleteValue
 // @grant        GM_setClipboard
 // @grant        GM_xmlhttpRequest
 // @grant        unsafeWindow
@@ -25,7 +26,7 @@
   if (window.__AISTUDIO_PROMPT_STUDIO_ACTIVE__) return;
   window.__AISTUDIO_PROMPT_STUDIO_ACTIVE__ = true;
 
-  const APP_VER = '2.4.2';
+  const APP_VER = '2.5.0';
   const GH_BASE = 'https://raw.githubusercontent.com/CielHaka/promt_studio/main/';
   const GH_SCRIPT_URL = GH_BASE + 'prompt-studio.user.js';
   const GH_ANN_URL = GH_BASE + 'tin.json';
@@ -35,30 +36,83 @@
   const LS_POS = 'sph_fab_pos_v1';
   const LS_PKG_META = 'sph_sys_meta_v20';
   const LS_ORIG_META = 'sph_orig_meta_v20';
+  const LS_SNAP_META = 'sph_snap_meta_v25';
   const LS_SHEET_CMDS = 'sph_sheet_cmds_v11';
   const LS_LOCAL_CMDS = 'sph_local_cmds_v11';
   const LS_CMD_QUEUE = 'sph_cmd_queue_v22';
+  const LS_CMD_PRESETS = 'sph_cmd_presets_v25';
   const LS_CTRL_CACHE = 'sph_ctrl_cache_v1';
+  const AISTUDIO_SYS_LS_KEY = 'aistudio_all_system_instructions';
+  const SNAP_MAX_HISTORY = 5;
 
-  /* ======================== 1. LƯU TRỮ NHẸ + INDEXEDDB CHO PROMPT KHỔNG LỒ ======================== */
+  /* ======================== 1. LƯU TRỮ REVISION + INDEXEDDB 5 SNAPSHOT ======================== */
+  const SPH_GM_ONLY_KEYS = new Set([LS_SHEET_CMDS, LS_LOCAL_CMDS, LS_CMD_QUEUE, LS_CMD_PRESETS, LS_CTRL_CACHE]);
+  const SPH_LS_MIRROR_MAX = 80000;
+
   const Store = {
+    hasGM: (typeof GM_getValue === 'function' && typeof GM_setValue === 'function'),
+    _rev: 0,
+    _unwrap(raw) {
+      if (raw == null) return null;
+      const p = (typeof raw === 'string') ? JSON.parse(raw) : raw;
+      if (p && typeof p === 'object' && p.__sphEnv === 1 && ('v' in p)) {
+        return { env: true, ts: Number(p.ts) || 0, rev: Number(p.rev) || 0, v: p.v };
+      }
+      return { env: false, ts: 0, rev: 0, v: p };
+    },
+    _isNewer(a, b) {
+      if (!b) return true;
+      if (!a) return false;
+      if (a.env !== b.env) return a.env;
+      if (a.ts !== b.ts) return a.ts > b.ts;
+      return a.rev >= b.rev;
+    },
     get(key, fallback) {
-      try {
-        if (typeof GM_getValue === 'function') {
-          const v = GM_getValue(key, null);
-          if (v != null) return typeof v === 'string' ? JSON.parse(v) : v;
+      let gmRec = null, lsRec = null;
+      if (this.hasGM) {
+        try { const raw = GM_getValue(key, null); if (raw != null) gmRec = this._unwrap(raw); } catch (e) {}
+      }
+      try { const rawLs = localStorage.getItem(key); if (rawLs != null) lsRec = this._unwrap(rawLs); } catch (e) {}
+      if (!gmRec && !lsRec) return fallback;
+      if (gmRec && !lsRec) return gmRec.v;
+      if (lsRec && !gmRec) {
+        if (this.hasGM) {
+          try {
+            const s = JSON.stringify({ __sphEnv: 1, ts: lsRec.ts || Date.now(), rev: lsRec.rev || 1, v: lsRec.v });
+            GM_setValue(key, s);
+            if (SPH_GM_ONLY_KEYS.has(key) || s.length > SPH_LS_MIRROR_MAX) {
+              try { localStorage.removeItem(key); } catch (e2) {}
+            }
+          } catch (e) {}
         }
-      } catch (e) {}
-      try {
-        const raw = localStorage.getItem(key);
-        if (raw != null) return JSON.parse(raw);
-      } catch (e) {}
-      return fallback;
+        return lsRec.v;
+      }
+      const pick = this._isNewer(gmRec, lsRec) ? gmRec : lsRec;
+      if (this.hasGM && pick === gmRec && SPH_GM_ONLY_KEYS.has(key)) {
+        try { localStorage.removeItem(key); } catch (e) {}
+      }
+      return pick.v;
     },
     set(key, val) {
-      const s = JSON.stringify(val);
-      try { if (typeof GM_setValue === 'function') GM_setValue(key, s); } catch (e) {}
-      try { localStorage.setItem(key, s); } catch (e) {}
+      let s = '';
+      try {
+        s = JSON.stringify({ __sphEnv: 1, ts: Date.now(), rev: ++this._rev, v: val });
+      } catch (e) {
+        return { ok: false, gmOk: false, lsOk: false, error: 'JSON: ' + (e && e.message || e) };
+      }
+      let gmOk = false, lsOk = false, err = '';
+      if (this.hasGM) {
+        try { GM_setValue(key, s); gmOk = true; }
+        catch (e) { err = 'GM: ' + (e && e.message || e); }
+      }
+      const skipLs = this.hasGM && gmOk && (SPH_GM_ONLY_KEYS.has(key) || s.length > SPH_LS_MIRROR_MAX);
+      if (skipLs) {
+        try { localStorage.removeItem(key); } catch (e) {}
+      } else {
+        try { localStorage.setItem(key, s); lsOk = true; }
+        catch (e) { err = (err ? err + ' | ' : '') + 'LS: ' + (e && e.message || e); }
+      }
+      return { ok: gmOk || lsOk, gmOk, lsOk, error: (gmOk || lsOk) ? '' : (err || 'Không thể lưu bộ nhớ') };
     }
   };
 
@@ -71,6 +125,7 @@
     turboRender: true,     // Tối ưu hiển thị >300k token
     dedupeMove: true,      // Tự gỡ bản cũ & dời sang vị trí mới nếu lệnh trùng
     stripComments: false,
+    collapseLines: false,  // Tùy chọn rút gọn đường kẻ dài (mặc định TẮT để bảo toàn khung UI)
     bellOn: true,          // Chuông báo khi tác vụ hoàn tất
     bellType: 'chime',     // 'chime' | 'pixel' | 'piano'
     bellVol: 0.9,          // 0..1
@@ -96,22 +151,40 @@
   }));
   const saveQueue = () => Store.set(LS_CMD_QUEUE, CMD_QUEUE);
 
+  let CMD_PRESETS = Store.get(LS_CMD_PRESETS, []);
+  if (!Array.isArray(CMD_PRESETS)) CMD_PRESETS = [];
+  CMD_PRESETS = CMD_PRESETS.filter(p => p && p.id && p.name && Array.isArray(p.items)).map(p => ({
+    id: String(p.id),
+    name: String(p.name).slice(0, 60),
+    ts: Number(p.ts) || Date.now(),
+    items: p.items.filter(x => x && x.text).map(x => ({
+      id: String(x.id || ('p_' + Math.random().toString(36).slice(2, 7))),
+      name: String(x.name || 'Lệnh'),
+      text: String(x.text),
+      pos: x.pos === 'top' ? 'top' : 'bottom'
+    }))
+  })).slice(0, 24);
+  const savePresets = () => Store.set(LS_CMD_PRESETS, CMD_PRESETS);
+
   let MEM_PKG = null;
   let MEM_ORIG = null;
   let PKG_META = Store.get(LS_PKG_META, Store.get('sph_sys_meta_v12', null));
   let ORIG_META = Store.get(LS_ORIG_META, null);
+  let SNAP_META = Store.get(LS_SNAP_META, []);
+  if (!Array.isArray(SNAP_META)) SNAP_META = [];
+  const MEM_SNAPS = new Map();
 
   const BigStore = {
     _open() {
       return new Promise((resolve, reject) => {
-        if (typeof indexedDB === 'undefined') return reject(new Error('No IDB'));
+        if (typeof indexedDB === 'undefined') return reject(new Error('IndexedDB không khả dụng'));
         const req = indexedDB.open('sph_big_store_v1', 1);
         req.onupgradeneeded = () => {
           const db = req.result;
           if (!db.objectStoreNames.contains('kv')) db.createObjectStore('kv');
         };
         req.onsuccess = () => resolve(req.result);
-        req.onerror = () => reject(req.error || new Error('IDB error'));
+        req.onerror = () => reject(req.error || new Error('Lỗi mở IndexedDB'));
       });
     },
     async putKey(dbKey, pkg) {
@@ -123,9 +196,13 @@
           if (pkg) st.put(pkg, dbKey);
           else st.delete(dbKey);
           tx.oncomplete = () => { db.close(); resolve(); };
-          tx.onerror = () => { db.close(); reject(tx.error); };
+          tx.onerror = () => { db.close(); reject(tx.error || new Error('Lỗi ghi IndexedDB')); };
+          tx.onabort = () => { db.close(); reject(tx.error || new Error('IndexedDB bị hủy (hết dung lượng)')); };
         });
-      } catch (e) {}
+        return { ok: true, error: '' };
+      } catch (e) {
+        return { ok: false, error: (e && e.message) ? String(e.message) : String(e) };
+      }
     },
     async getKey(dbKey) {
       try {
@@ -139,10 +216,16 @@
       } catch (e) { return null; }
     },
     async savePkg(pkg) {
-      MEM_PKG = pkg;
-      PKG_META = pkg ? { title: pkg.title, len: pkg.len, lines: pkg.lines, ts: pkg.ts } : null;
-      Store.set(LS_PKG_META, PKG_META);
-      await this.putKey('sys_pkg', pkg);
+      const r = await this.putKey('sys_pkg', pkg);
+      if (r.ok || !pkg) {
+        MEM_PKG = pkg;
+        PKG_META = pkg ? { title: pkg.title, len: pkg.len, lines: pkg.lines, ts: pkg.ts } : null;
+        Store.set(LS_PKG_META, PKG_META);
+      } else {
+        MEM_PKG = pkg;
+        toast('⚠️ IndexedDB không lưu được dài hạn (' + r.error + ') — chỉ giữ tạm trên RAM phiên này!', 4500);
+      }
+      return r;
     },
     async loadPkg() {
       if (MEM_PKG && MEM_PKG.text) return MEM_PKG;
@@ -154,11 +237,48 @@
       }
       return null;
     },
-    async saveOrigBackup(pkg) {
-      MEM_ORIG = pkg;
-      ORIG_META = pkg ? { title: pkg.title, len: pkg.len, lines: pkg.lines, ts: pkg.ts } : null;
-      Store.set(LS_ORIG_META, ORIG_META);
-      await this.putKey('sys_orig_backup', pkg);
+    async saveOrigBackup(pkg, reason = 'Sao lưu tự động') {
+      if (!pkg) {
+        await this.putKey('sys_orig_backup', null);
+        MEM_ORIG = null;
+        ORIG_META = null;
+        Store.set(LS_ORIG_META, null);
+        return { ok: true, error: '' };
+      }
+      const rOrig = await this.putKey('sys_orig_backup', pkg);
+      if (rOrig.ok) {
+        MEM_ORIG = pkg;
+        ORIG_META = { title: pkg.title, len: pkg.len, lines: pkg.lines, ts: pkg.ts };
+        Store.set(LS_ORIG_META, ORIG_META);
+      } else {
+        MEM_ORIG = pkg;
+      }
+      // Đồng thời lưu vào lịch sử 5 bản Snapshot gần nhất
+      const snapId = 'sn_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 5);
+      const snapObj = Object.assign({ id: snapId, reason, cid: pkg.cid || getChatId() }, pkg);
+      const rSnap = await this.putKey('sys_snap_' + snapId, snapObj);
+      MEM_SNAPS.set(snapId, snapObj);
+      if (rSnap.ok) {
+        const metaItem = {
+          id: snapId,
+          title: snapObj.title || 'System Prompt',
+          reason: String(reason || 'Snapshot').slice(0, 48),
+          cid: snapObj.cid,
+          len: snapObj.len,
+          lines: snapObj.lines,
+          ts: snapObj.ts || Date.now()
+        };
+        SNAP_META = [metaItem, ...SNAP_META.filter(x => x && x.id !== snapId)];
+        while (SNAP_META.length > SNAP_MAX_HISTORY) {
+          const old = SNAP_META.pop();
+          if (old && old.id) {
+            MEM_SNAPS.delete(old.id);
+            this.putKey('sys_snap_' + old.id, null);
+          }
+        }
+        Store.set(LS_SNAP_META, SNAP_META);
+      }
+      return rSnap.ok ? rSnap : rOrig;
     },
     async loadOrigBackup() {
       if (MEM_ORIG && MEM_ORIG.text) return MEM_ORIG;
@@ -169,6 +289,21 @@
         return res;
       }
       return null;
+    },
+    async loadSnapshot(id) {
+      if (MEM_SNAPS.has(id)) return MEM_SNAPS.get(id);
+      const res = await this.getKey('sys_snap_' + id);
+      if (res && res.text) {
+        MEM_SNAPS.set(id, res);
+        return res;
+      }
+      return null;
+    },
+    async deleteSnapshot(id) {
+      MEM_SNAPS.delete(id);
+      await this.putKey('sys_snap_' + id, null);
+      SNAP_META = SNAP_META.filter(x => x && x.id !== id);
+      Store.set(LS_SNAP_META, SNAP_META);
     }
   };
 
@@ -604,7 +739,7 @@
     ctx.imageSmoothingEnabled = false;
     pipFrame++;
     const now = Date.now();
-    const isWorking = TASK.active || inflightSaveCount > 0;
+    const isWorking = TASK.active || getActiveInflightSaveCount() > 0;
     const isDone = !isWorking && TASK.doneUntil > now;
     const isErr = !isWorking && !isDone && TASK.errUntil > now;
 
@@ -896,15 +1031,24 @@
   /* ======================== 3. WORKER CHẠY NGẦM (NÉN RÁC + TÁCH LORE + PARSE MẠNG KHÔNG ĐƠ) ======================== */
   const WORKER_SRC = `
     function estTok(len) { return Math.round((len || 0) / 3.4); }
-    function safeMinify(raw, stripComments) {
+    function safeMinify(raw, stripComments, collapseLines) {
       var s = String(raw || '').replace(/\\r\\n?/g, '\\n');
       if (stripComments) s = s.replace(/<!--[\\s\\S]*?-->/g, '');
       var lines = s.split('\\n');
       var out = [];
       var blankRun = 0;
+      var inFence = false;
+      var fenceCh = '';
       for (var i = 0; i < lines.length; i++) {
         var ln = lines[i].replace(/[ \\t]+$/g, '');
-        if (/^[ \\t]*([=\\-*_~•·─═✦✧★☆#])\\1{5,}[ \\t]*$/.test(ln)) ln = '---';
+        var fm = ln.match(/^[ \\t]*(\`{3,}|~{3,})/);
+        if (fm) {
+          if (!inFence) { inFence = true; fenceCh = fm[1][0]; }
+          else if (fm[1][0] === fenceCh) { inFence = false; fenceCh = ''; }
+        }
+        if (collapseLines && !inFence && /^[ \\t]*([\\-*_~•·─═✦✧★☆])\\1{7,}[ \\t]*$/.test(ln)) {
+          ln = '---';
+        }
         if (!ln.trim()) {
           blankRun++;
           if (blankRun <= 1) out.push('');
@@ -930,12 +1074,23 @@
         }
         curLines = [];
       }
-      function isHdr(ln) {
+      function hasClosingTagAhead(tag, fromIdx) {
+        var closeStr = '</' + tag + '>';
+        var limit = Math.min(lines.length, fromIdx + 2500);
+        for (var k = fromIdx + 1; k < limit; k++) {
+          if (lines[k].trim() === closeStr) return true;
+        }
+        return false;
+      }
+      function isHdr(ln, lineIdx) {
         var t = ln.trim();
         if (!t || t.length > 100) return null;
         if (/^#{1,4}\\s+\\S/.test(t)) return t.replace(/^#{1,4}\\s+/, '').trim();
-        var xm = t.match(/^<([a-zA-Z0-9_\\-\\u00C0-\\u1EF9]{2,42})>$/);
-        if (xm) return { title: '<' + xm[1] + '>', xmlTag: xm[1] };
+        var xm = t.match(/^<([a-zA-Z0-9_\\-\\u00C0-\\u1EF9]{2,42})(?:\\s+[^<>]{1,60})?>$/);
+        if (xm && !/^<\\//.test(t) && !/\\/>$/.test(t)) {
+          var closed = hasClosingTagAhead(xm[1], lineIdx);
+          return closed ? { title: '<' + xm[1] + '>', xmlTag: xm[1] } : '<' + xm[1] + '>';
+        }
         if (/^\\[[^\\]\\n]{2,76}\\]$/.test(t) || /^【[^】\\n]{2,76}】$/.test(t)) return t;
         if (/^(?:Quyển|Chương|Phần|Mục|Hồ sơ|Bối cảnh|Nhân vật|Luật|Part|Chapter|Book|Arc|Section|Rule|Lore|Module)\\s+[\\dIVXLC]+(?:[:.\\s\\-–—].*)?$/i.test(t)) return t;
         var dm = t.match(/^(?:={3,}|-{3,}|✦|❖|◈|◆)\\s*([^=\\-\\n]{2,70}?)\\s*(?:={3,}|-{3,}|✦|❖|◈|◆)?$/);
@@ -949,7 +1104,7 @@
           if (ln.trim() === '</' + openXmlTag + '>') openXmlTag = '';
           continue;
         }
-        var hdr = isHdr(ln);
+        var hdr = isHdr(ln, i);
         if (hdr) {
           if (curLines.length && curLines.some(function(x){ return x.trim(); })) flush();
           if (typeof hdr === 'object') { curTitle = hdr.title; openXmlTag = hdr.xmlTag; }
@@ -1000,7 +1155,7 @@
           if (v && typeof v === 'object') {
             var hit = extractSysFromObj(v, depth + 1);
             if (hit) return hit;
-          } else if (typeof v === 'string' && v.length > 40 && (v[0] === '{' || v[0] === '[') && v.indexOf('systemInstruction') !== -1) {
+          } else if (typeof v === 'string' && v.length > 40 && (v[0] === '{' || v[0] === '[') && (v.indexOf('systemInstruction') !== -1 || v.indexOf('system_instruction') !== -1)) {
             try { var h2 = extractSysFromObj(JSON.parse(v), depth + 1); if (h2) return h2; } catch (e) {}
           }
         }
@@ -1010,61 +1165,33 @@
           if (v2 && typeof v2 === 'object') {
             var hit2 = extractSysFromObj(v2, depth + 1);
             if (hit2) return hit2;
-          } else if (typeof v2 === 'string' && v2.length > 40 && (v2[0] === '{' || v2[0] === '[') && v2.indexOf('systemInstruction') !== -1) {
+          } else if (typeof v2 === 'string' && v2.length > 40 && (v2[0] === '{' || v2[0] === '[') && (v2.indexOf('systemInstruction') !== -1 || v2.indexOf('system_instruction') !== -1)) {
             try { var h3 = extractSysFromObj(JSON.parse(v2), depth + 1); if (h3) return h3; } catch (e) {}
           }
         }
       }
       return '';
     }
-    function extractSysFromRpcArray(arr) {
-      if (!Array.isArray(arr)) return '';
-      var best = '';
-      function walk(node, depth) {
-        if (depth > 7 || !node) return;
-        if (typeof node === 'string') {
-          if (node.length > best.length && node.length >= 200 && node.indexOf('\\n') !== -1 &&
-              !/^\\s*[\\[{<]/.test(node) && !/^https?:\\/\\//i.test(node)) {
-            best = node;
-          }
-          return;
-        }
-        if (Array.isArray(node)) {
-          for (var i = 0; i < node.length && i < 24; i++) walk(node[i], depth + 1);
-        }
-      }
-      for (var i = 0; i < Math.min(arr.length, 16); i++) {
-        var n = arr[i];
-        if (typeof n === 'string' && n.length > 40 && n[0] === '{' && n.indexOf('systemInstruction') !== -1) {
-          try { var hit = extractSysFromObj(JSON.parse(n), 0); if (hit) return hit; } catch (e) {}
-        }
-        walk(n, 0);
-      }
-      return best;
-    }
-    function parseNetSys(rawText, isDrivePromptRpc) {
+    function parseNetSys(rawText) {
       var cleaned = rawText;
       if (cleaned.indexOf(")]}'") === 0) {
         var nl = cleaned.indexOf('\\n');
         if (nl >= 0) cleaned = cleaned.slice(nl + 1);
       }
-      var hasSysKey = cleaned.indexOf('systemInstruction') !== -1 || cleaned.indexOf('system_instruction') !== -1;
+      // Chỉ trích xuất từ trường systemInstruction / system_instruction rõ ràng (tránh bắt nhầm lượt truyện!)
+      if (cleaned.indexOf('systemInstruction') === -1 && cleaned.indexOf('system_instruction') === -1) return '';
       var parsed = JSON.parse(cleaned);
-      var sysTxt = hasSysKey ? extractSysFromObj(parsed, 0) : '';
-      if (!sysTxt && isDrivePromptRpc && Array.isArray(parsed)) {
-        sysTxt = extractSysFromRpcArray(parsed);
-      }
-      return sysTxt || '';
+      return extractSysFromObj(parsed, 0) || '';
     }
     self.onmessage = function(ev) {
       var d = ev.data || {};
       try {
         if (d.cmd === 'minify') {
-          self.postMessage({ id: d.id, ok: true, result: safeMinify(d.text, d.stripComments) });
+          self.postMessage({ id: d.id, ok: true, result: safeMinify(d.text, d.stripComments, d.collapseLines) });
         } else if (d.cmd === 'sections') {
           self.postMessage({ id: d.id, ok: true, result: parseSections(d.text) });
         } else if (d.cmd === 'netparse') {
-          self.postMessage({ id: d.id, ok: true, result: parseNetSys(d.text, d.isDrivePromptRpc) });
+          self.postMessage({ id: d.id, ok: true, result: parseNetSys(d.text) });
         }
       } catch (err) {
         self.postMessage({ id: d.id, ok: false, error: String(err && err.message || err) });
@@ -1104,16 +1231,24 @@
     }
   }
 
-  async function safeMinifyChunked(raw, stripComments) {
+  async function safeMinifyChunked(raw, stripComments, collapseLines) {
     let s = normEol(raw);
     if (stripComments) s = s.replace(/<!--[\s\S]*?-->/g, '');
     const lines = s.split('\n');
     const out = [];
     let blankRun = 0;
+    let inFence = false, fenceCh = '';
     const STEP = 1800;
     for (let i = 0; i < lines.length; i++) {
       let ln = lines[i].replace(/[ \t]+$/g, '');
-      if (/^[ \t]*([=\-*_~•·─═✦✧★☆#])\1{5,}[ \t]*$/.test(ln)) ln = '---';
+      const fm = ln.match(/^[ \t]*(`{3,}|~{3,})/);
+      if (fm) {
+        if (!inFence) { inFence = true; fenceCh = fm[1][0]; }
+        else if (fm[1][0] === fenceCh) { inFence = false; fenceCh = ''; }
+      }
+      if (collapseLines && !inFence && /^[ \t]*([\-*_~•·─═✦✧★☆])\1{7,}[ \t]*$/.test(ln)) {
+        ln = '---';
+      }
       if (!ln.trim()) {
         blankRun++;
         if (blankRun <= 1) out.push('');
@@ -1143,12 +1278,23 @@
       curLines = [];
     };
 
-    const isHdr = ln => {
+    const hasClosingTagAhead = (tag, fromIdx) => {
+      const closeStr = `</${tag}>`;
+      const limit = Math.min(lines.length, fromIdx + 2500);
+      for (let k = fromIdx + 1; k < limit; k++) {
+        if (lines[k].trim() === closeStr) return true;
+      }
+      return false;
+    };
+
+    const isHdr = (ln, lineIdx) => {
       const t = ln.trim();
       if (!t || t.length > 100) return null;
       if (/^#{1,4}\s+\S/.test(t)) return t.replace(/^#{1,4}\s+/, '').trim();
-      const xm = t.match(/^<([a-zA-Z0-9_\-\u00C0-\u1EF9]{2,42})>$/);
-      if (xm) return { title: `<${xm[1]}>`, xmlTag: xm[1] };
+      const xm = t.match(/^<([a-zA-Z0-9_\-\u00C0-\u1EF9]{2,42})(?:\s+[^<>]{1,60})?>$/);
+      if (xm && !/^<\//.test(t) && !/\/>$/.test(t)) {
+        return hasClosingTagAhead(xm[1], lineIdx) ? { title: `<${xm[1]}>`, xmlTag: xm[1] } : `<${xm[1]}>`;
+      }
       if (/^\[[^\]\n]{2,76}\]$/.test(t) || /^【[^】\n]{2,76}】$/.test(t)) return t;
       if (/^(?:Quyển|Chương|Phần|Mục|Hồ sơ|Bối cảnh|Nhân vật|Luật|Part|Chapter|Book|Arc|Section|Rule|Lore|Module)\s+[\dIVXLC]+(?:[:.\s\-–—].*)?$/i.test(t)) return t;
       const dm = t.match(/^(?:={3,}|-{3,}|✦|❖|◈|◆)\s*([^=\-\n]{2,70}?)\s*(?:={3,}|-{3,}|✦|❖|◈|◆)?$/);
@@ -1163,7 +1309,7 @@
         curLines.push(ln);
         if (ln.trim() === `</${openXmlTag}>`) openXmlTag = '';
       } else {
-        const hdr = isHdr(ln);
+        const hdr = isHdr(ln, i);
         if (hdr) {
           if (curLines.length && curLines.some(l => l.trim())) flush();
           if (typeof hdr === 'object') { curTitle = hdr.title; openXmlTag = hdr.xmlTag; }
@@ -1210,7 +1356,7 @@
         });
       } catch (e) {}
     }
-    if (cmd === 'minify') return await safeMinifyChunked(payload.text, payload.stripComments);
+    if (cmd === 'minify') return await safeMinifyChunked(payload.text, payload.stripComments, payload.collapseLines);
     if (cmd === 'sections') return await parseLoreSectionsChunked(payload.text);
     return '';
   }
@@ -1242,14 +1388,13 @@
 
   function inspectNetworkPayloadAsync(rawText, urlStr, cidAtReq) {
     if (!rawText || rawText.length < 40 || rawText.length > 22000000) return;
-    const isDrivePromptRpc = /(?:ResolveDriveResource|GetPrompt|LoadPrompt|files\/)/i.test(urlStr || '');
     const hasSysKey = rawText.indexOf('systemInstruction') !== -1 || rawText.indexOf('system_instruction') !== -1;
-    if (!hasSysKey && !isDrivePromptRpc) return;
+    if (!hasSysKey) return;
 
     const w = getBgWorker();
     if (!w) return;
 
-    runOffThread('netparse', { text: rawText, isDrivePromptRpc }).then(sysTxt => {
+    runOffThread('netparse', { text: rawText }).then(sysTxt => {
       if (!sysTxt || !sysTxt.trim()) return;
       if (DIRTY_CHATS.has(cidAtReq)) return;
       NET_SYS_BY_CHAT.set(cidAtReq, {
@@ -1263,10 +1408,17 @@
     }).catch(() => {});
   }
 
+  function getActiveInflightSaveCount() {
+    if (inflightSaveCount > 0 && lastSaveActivityTs && (Date.now() - lastSaveActivityTs > 45000)) {
+      inflightSaveCount = 0;
+    }
+    return inflightSaveCount;
+  }
+
   function installNetworkSniffer() {
     const pageWin = (typeof unsafeWindow !== 'undefined' && unsafeWindow) ? unsafeWindow : window;
     try {
-      if (pageWin.fetch && !pageWin.fetch.__sphHooked23) {
+      if (pageWin.fetch && !pageWin.fetch.__sphHooked25) {
         const origFetch = pageWin.fetch;
         const wrappedFetch = function (input) {
           const url = typeof input === 'string' ? input : (input && input.url) || '';
@@ -1275,14 +1427,25 @@
             inflightSaveCount++;
             lastSaveActivityTs = Date.now();
           }
-          const pr = origFetch.apply(this, arguments);
-          if (trackSave) {
+          let pr;
+          try {
+            pr = origFetch.apply(this, arguments);
+          } catch (syncErr) {
+            if (trackSave) {
+              inflightSaveCount = Math.max(0, inflightSaveCount - 1);
+              lastSaveActivityTs = Date.now();
+            }
+            throw syncErr;
+          }
+          if (trackSave && pr && typeof pr.finally === 'function') {
             pr.finally(() => {
               inflightSaveCount = Math.max(0, inflightSaveCount - 1);
               lastSaveActivityTs = Date.now();
             });
+          } else if (trackSave) {
+            inflightSaveCount = Math.max(0, inflightSaveCount - 1);
           }
-          if (shouldSniffPromptLoadUrl(url)) {
+          if (shouldSniffPromptLoadUrl(url) && pr && typeof pr.then === 'function') {
             const cidAtReq = getChatId();
             pr.then(res => {
               try {
@@ -1295,42 +1458,50 @@
           }
           return pr;
         };
-        wrappedFetch.__sphHooked23 = true;
+        wrappedFetch.__sphHooked25 = true;
         pageWin.fetch = wrappedFetch;
       }
     } catch (e) {}
 
     try {
       const XHR = pageWin.XMLHttpRequest;
-      if (XHR && XHR.prototype && !XHR.prototype.__sphHooked23) {
+      if (XHR && XHR.prototype && !XHR.prototype.__sphHooked25) {
         const origOpen = XHR.prototype.open;
         const origSend = XHR.prototype.send;
         XHR.prototype.open = function (method, url) {
-          this.__sphUrl23 = String(url || '');
+          this.__sphUrl25 = String(url || '');
           return origOpen.apply(this, arguments);
         };
         XHR.prototype.send = function () {
-          const trackSave = isSaveOrCountUrl(this.__sphUrl23);
+          const trackSave = isSaveOrCountUrl(this.__sphUrl25);
           if (trackSave) {
             inflightSaveCount++;
             lastSaveActivityTs = Date.now();
             this.addEventListener('loadend', () => {
               inflightSaveCount = Math.max(0, inflightSaveCount - 1);
               lastSaveActivityTs = Date.now();
-            });
+            }, { once: true });
           }
-          if (shouldSniffPromptLoadUrl(this.__sphUrl23)) {
+          if (shouldSniffPromptLoadUrl(this.__sphUrl25)) {
             const cidAtReq = getChatId();
             this.addEventListener('load', function () {
               try {
                 if (this.responseType && this.responseType !== '' && this.responseType !== 'text') return;
-                if (typeof this.responseText === 'string') inspectNetworkPayloadAsync(this.responseText, this.__sphUrl23, cidAtReq);
+                if (typeof this.responseText === 'string') inspectNetworkPayloadAsync(this.responseText, this.__sphUrl25, cidAtReq);
               } catch (e) {}
-            });
+            }, { once: true });
           }
-          return origSend.apply(this, arguments);
+          try {
+            return origSend.apply(this, arguments);
+          } catch (syncErr) {
+            if (trackSave) {
+              inflightSaveCount = Math.max(0, inflightSaveCount - 1);
+              lastSaveActivityTs = Date.now();
+            }
+            throw syncErr;
+          }
         };
-        XHR.prototype.__sphHooked23 = true;
+        XHR.prototype.__sphHooked25 = true;
       }
     } catch (e) {}
   }
@@ -1340,18 +1511,17 @@
   async function waitForGoogleSaveIdle(taskId, maxWaitMs = 24000) {
     if (!CFG.waitGoogleSave) return;
     const t0 = Date.now();
-    // Chờ tối đa 2.2s xem Google có phát sinh request Save/CountTokens không
     while (Date.now() - t0 < 2200) {
       if (TASK.abort) return;
-      if (inflightSaveCount > 0) break;
+      if (getActiveInflightSaveCount() > 0) break;
       await sleep(160);
     }
-    if (inflightSaveCount === 0) return;
+    if (getActiveInflightSaveCount() === 0) return;
     updateTask(taskId, 'Đã ghi vào khung — đang chờ Google lưu & đếm token...');
     let quietSince = 0;
     while (Date.now() - t0 < maxWaitMs) {
       if (TASK.abort) return;
-      if (inflightSaveCount === 0) {
+      if (getActiveInflightSaveCount() === 0) {
         if (!quietSince) quietSince = Date.now();
         if (Date.now() - quietSince >= 700) return;
       } else {
@@ -1748,10 +1918,21 @@
   let sysTempUnlocked = false;
   let lastFreezeChatId = getChatId();
 
+  function setAttrIfDiff(node, attr, val) {
+    if (!node) return;
+    if (val == null) {
+      if (node.hasAttribute(attr)) node.removeAttribute(attr);
+    } else {
+      const s = String(val);
+      if (node.getAttribute(attr) !== s) node.setAttribute(attr, s);
+    }
+  }
+
   function applyPerfAttrs() {
-    document.documentElement.setAttribute('data-sph-freeze', CFG.freezeSys ? '1' : '0');
-    document.documentElement.setAttribute('data-sph-sys-unlocked', sysTempUnlocked ? '1' : '0');
-    document.documentElement.setAttribute('data-sph-turbo', CFG.turboRender ? '1' : '0');
+    const root = document.documentElement;
+    setAttrIfDiff(root, 'data-sph-freeze', CFG.freezeSys ? '1' : '0');
+    setAttrIfDiff(root, 'data-sph-sys-unlocked', sysTempUnlocked ? '1' : '0');
+    setAttrIfDiff(root, 'data-sph-turbo', CFG.turboRender ? '1' : '0');
   }
   applyPerfAttrs();
 
@@ -1760,9 +1941,18 @@
       'ms-system-instructions textarea, .system-instructions-card textarea, textarea[aria-label*="System instruction" i], textarea[placeholder*="System instruction" i], textarea[placeholder*="tone and style" i]'
     );
     if (direct && !direct.closest(SKIP_PARENT)) return direct;
-    const scopes = $$('ms-right-side-panel textarea, ms-run-settings textarea, .cdk-overlay-container textarea');
+    const scopes = $$('ms-right-side-panel textarea, ms-run-settings textarea');
     for (let i = 0; i < scopes.length; i++) {
       if (!scopes[i].closest(SKIP_PARENT)) return scopes[i];
+    }
+    const overlayTas = $$('.cdk-overlay-container textarea');
+    for (let i = 0; i < overlayTas.length; i++) {
+      const t = overlayTas[i];
+      if (t.closest(SKIP_PARENT)) continue;
+      if (t.closest('ms-system-instructions, ms-system-instructions-panel, [class*="system-instruction" i]') ||
+          /system\s*instruction|tone\s*and\s*style|hướng\s*dẫn\s*hệ\s*thống/i.test((t.getAttribute('aria-label') || '') + ' ' + (t.getAttribute('placeholder') || ''))) {
+        return t;
+      }
     }
     return null;
   }
@@ -1787,7 +1977,7 @@
   }
 
   let bannerSyncTm = 0;
-  function scheduleBannerSync(delayMs = 60) {
+  function scheduleBannerSync(delayMs = 80) {
     if (bannerSyncTm) return;
     bannerSyncTm = setTimeout(() => {
       bannerSyncTm = 0;
@@ -1808,7 +1998,7 @@
     const sysCard = $('ms-system-instructions, .system-instructions-card');
     const host = (ta && (ta.closest('ms-system-instructions, .system-instructions-card, .mat-mdc-dialog-container') || ta.parentElement)) || sysCard;
     if (!host) return;
-    host.setAttribute('data-sph-sys-host', '1');
+    setAttrIfDiff(host, 'data-sph-sys-host', '1');
 
     let liveLen = 0;
     if (ta) {
@@ -1819,14 +2009,14 @@
     const netLen = (!DIRTY_CHATS.has(cid) && (NET_SYS_BY_CHAT.get(cid) || {}).len) || 0;
     const knownLen = liveLen || KNOWN_LEN_BY_CHAT.get(cid) || netLen || 0;
 
-    // Prompt ngắn (<12k ký tự) tự mở tự nhiên để gõ trực tiếp không cần qua thanh đóng băng
-    const isShort = !!(ta && liveLen < FREEZE_MIN_CHARS);
+    // Chỉ coi là prompt ngắn khi thực sự <12k VÀ không phải trạng thái textarea vừa mount chưa kịp nạp từ mạng
+    const isShort = !!(ta && liveLen < FREEZE_MIN_CHARS && (liveLen > 0 || knownLen < FREEZE_MIN_CHARS));
     if (isShort) {
-      host.setAttribute('data-sph-short', '1');
-      if (ta) ta.setAttribute('data-sph-short', '1');
+      setAttrIfDiff(host, 'data-sph-short', '1');
+      if (ta) setAttrIfDiff(ta, 'data-sph-short', '1');
     } else {
-      host.removeAttribute('data-sph-short');
-      if (ta) ta.removeAttribute('data-sph-short');
+      setAttrIfDiff(host, 'data-sph-short', null);
+      if (ta) setAttrIfDiff(ta, 'data-sph-short', null);
     }
 
     let bar = host.querySelector(':scope > .sph-freeze-bar');
@@ -1837,7 +2027,7 @@
 
     const isFrozen = !sysTempUnlocked;
     const tokK = knownLen > 0 ? Math.max(1, Math.round(knownLen / 3400)) : 0;
-    const sig = (isFrozen ? 'F:' : 'U:') + knownLen;
+    const sig = (isFrozen ? 'F:' : 'U:') + tokK + ':' + (knownLen > 0 ? 1 : 0);
     if (!bar) {
       bar = el('div', { class: 'sph-freeze-bar', 'data-sph': '1' });
       host.prepend(bar);
@@ -1979,15 +2169,20 @@
     return ta;
   }
 
-  async function readLiveSysForEdit(taskId = 0) {
-    document.documentElement.setAttribute('data-sph-freeze', '1');
-    document.documentElement.setAttribute('data-sph-sys-unlocked', '0');
+  async function readLiveSysForEdit(taskId = 0, expectedCid = '') {
+    const startCid = expectedCid || getChatId();
+    setAttrIfDiff(document.documentElement, 'data-sph-freeze', '1');
+    setAttrIfDiff(document.documentElement, 'data-sph-sys-unlocked', '0');
     try {
       const ta = await ensureSysPromptInput(30000, taskId);
       if (!ta) return null;
+      if (getChatId() !== startCid) {
+        toast('⚠️ Đã hủy đọc vì bạn vừa chuyển sang phòng chat khác!');
+        return null;
+      }
       const val = typeof ta.value === 'string' ? ta.value : '';
-      KNOWN_LEN_BY_CHAT.set(getChatId(), val.length);
-      return { ta, text: val };
+      KNOWN_LEN_BY_CHAT.set(startCid, val.length);
+      return { ta, text: val, cid: startCid };
     } finally {
       applyPerfAttrs();
       scheduleBannerSync(40);
@@ -2001,40 +2196,49 @@
       hardenTextareaPerf(taNow);
       const val = taNow.value;
       KNOWN_LEN_BY_CHAT.set(cid, val.length);
-      return { text: val, source: 'dom' };
+      return { text: val, source: 'dom', cid };
     }
     if (!DIRTY_CHATS.has(cid)) {
       const netHit = NET_SYS_BY_CHAT.get(cid);
       if (netHit && netHit.text && /\S/.test(netHit.text)) {
-        return { text: netHit.text, source: 'network' };
+        return { text: netHit.text, source: 'network', cid };
       }
     }
     if (!allowOpenPanel) return null;
-    const live = await readLiveSysForEdit(taskId);
-    return live ? { text: live.text, source: 'dom-opened' } : null;
+    const live = await readLiveSysForEdit(taskId, cid);
+    return live ? { text: live.text, source: 'dom-opened', cid: live.cid } : null;
   }
 
-  async function writeSystemPromptFast(newText, knownTa = null, taskId = 0) {
-    document.documentElement.setAttribute('data-sph-freeze', '1');
-    document.documentElement.setAttribute('data-sph-sys-unlocked', '0');
+  async function writeSystemPromptFast(newText, knownTa = null, taskId = 0, expectedCid = '') {
+    const startCid = expectedCid || getChatId();
+    setAttrIfDiff(document.documentElement, 'data-sph-freeze', '1');
+    setAttrIfDiff(document.documentElement, 'data-sph-sys-unlocked', '0');
     try {
       const ta = (knownTa && knownTa.isConnected) ? knownTa : await ensureSysPromptInput(30000, taskId);
       if (!ta) return false;
+      if (getChatId() !== startCid) {
+        toast('🚫 Đã chặn ghi vì bạn vừa chuyển sang phòng chat khác (bảo vệ dữ liệu)!', 4200);
+        return false;
+      }
       hardenTextareaPerf(ta);
       const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set;
       if (setter) setter.call(ta, newText);
       else ta.value = newText;
       ta.dispatchEvent(new Event('input', { bubbles: true, cancelable: true }));
       ta.dispatchEvent(new Event('change', { bubbles: true }));
-      const cid = getChatId();
-      DIRTY_CHATS.delete(cid);
-      NET_SYS_BY_CHAT.set(cid, {
+      // Xác minh đọc lại giá trị trong textarea
+      if (typeof ta.value !== 'string' || ta.value.length !== newText.length) {
+        toast('⚠️ Cảnh báo: Độ dài đọc lại từ ô System không khớp với nội dung vừa ghi!', 4200);
+        return false;
+      }
+      DIRTY_CHATS.delete(startCid);
+      NET_SYS_BY_CHAT.set(startCid, {
         text: newText,
         len: newText.length,
         lines: countLinesFast(newText),
         ts: Date.now()
       });
-      KNOWN_LEN_BY_CHAT.set(cid, newText.length);
+      KNOWN_LEN_BY_CHAT.set(startCid, newText.length);
       scheduleBannerSync();
       return true;
     } finally {
@@ -2809,11 +3013,17 @@
     if (/^\s*<!doctype html/i.test(csv)) throw new Error('Link Google Sheets chưa mở quyền xem công khai!');
     const rows = parseCSV(csv).filter(r => r.some(c => c.trim()));
     const out = [];
+    const seenNameCnt = Object.create(null);
     for (let i = 0; i < rows.length; i++) {
       const colA = (rows[i][0] || '').trim();
       const colB = (rows[i][1] || '').trim();
       if (i === 0 && /^(tên lệnh|ten lenh|name|title|lệnh|lenh)$/i.test(colA) && /^(nội dung|noi dung|content|prompt|text)$/i.test(colB)) continue;
-      if (colA && colB) out.push({ id: 'sh-' + i + '-' + colA.slice(0, 12), name: colA, text: colB });
+      if (colA && colB) {
+        const normNm = colA.toLowerCase().replace(/\s+/g, ' ');
+        seenNameCnt[normNm] = (seenNameCnt[normNm] || 0) + 1;
+        const stableId = 'sh_' + hashStr36(normNm) + (seenNameCnt[normNm] > 1 ? '_' + seenNameCnt[normNm] : '');
+        out.push({ id: stableId, name: colA, text: colB });
+      }
     }
     return out;
   }
@@ -2826,6 +3036,18 @@
       const parsed = parseTwoColSheet(await fetchSheetText(url));
       SHEET_CMDS = parsed;
       Store.set(LS_SHEET_CMDS, SHEET_CMDS);
+      // Tự đồng bộ nội dung mới nhất vào Hàng đợi & Bộ lệnh mẫu theo tên/ID ổn định
+      const byId = new Map(parsed.map(x => [x.id, x]));
+      const byName = new Map(parsed.map(x => [x.name.toLowerCase().trim(), x]));
+      let qChanged = false;
+      CMD_QUEUE.forEach(q => {
+        const hit = byId.get(q.id) || (q.id.startsWith('sh') ? byName.get((q.name || '').toLowerCase().trim()) : null);
+        if (hit && (q.id !== hit.id || q.text !== hit.text || q.name !== hit.name)) {
+          q.id = hit.id; q.name = hit.name; q.text = hit.text;
+          qChanged = true;
+        }
+      });
+      if (qChanged) saveQueue();
       if (!silent) toast(`✓ Đã đồng bộ ${parsed.length} lệnh từ Sheet!`);
       return true;
     } catch (e) {
@@ -2839,6 +3061,16 @@
     if (!clean) return { text: fullText, removed: 0 };
     let cur = normEol(fullText);
     let removed = 0;
+    // Với lệnh rất ngắn (<16 ký tự), ưu tiên chỉ xóa khi đứng độc lập cả dòng để tránh cắt nhầm giữa câu
+    if (clean.length < 16) {
+      const lines = cur.split('\n');
+      const kept = [];
+      for (let i = 0; i < lines.length; i++) {
+        if (lines[i].trim() === clean) removed++;
+        else kept.push(lines[i]);
+      }
+      if (removed > 0) return { text: kept.join('\n').replace(/\n{3,}/g, '\n\n').trim(), removed };
+    }
     let idx = cur.indexOf(clean);
     while (idx !== -1) {
       cur = cur.slice(0, idx) + cur.slice(idx + clean.length);
@@ -2851,112 +3083,383 @@
     return { text: cur, removed };
   }
 
+  function getKnownSysTextForCurrentChat() {
+    const cid = getChatId();
+    const ta = findSysPromptInput();
+    if (ta && typeof ta.value === 'string' && ta.value.length > 0) return normEol(ta.value);
+    if (!DIRTY_CHATS.has(cid)) {
+      const net = NET_SYS_BY_CHAT.get(cid);
+      if (net && net.text) return normEol(net.text);
+    }
+    return '';
+  }
+
   async function applyOrderedCommands(entries) {
+    if (busy) { toast('⏳ Đang có tác vụ khác chạy — đợi xong nhé!'); return false; }
     const list = (entries || [])
       .map(e => ({ name: e.name || 'Lệnh', text: normEol(e.text).trim(), pos: e.pos === 'top' ? 'top' : 'bottom' }))
       .filter(e => e.text);
     if (!list.length) { toast('Chưa có lệnh nào để dán!'); return false; }
 
+    busy = true;
+    const expectedCid = getChatId();
     const tid = beginTask(`Đang dán ${list.length} lệnh`, 'Đang mở khung System Instructions (có thể chuyển app)...');
-    await yieldUI();
+    try {
+      await yieldUI();
+      const live = await readLiveSysForEdit(tid, expectedCid);
+      if (!live) {
+        failTask(tid, TASK.abort ? 'Đã hủy dán lệnh' : 'Không mở được ô System Instructions');
+        toast(TASK.abort ? '⏹ Đã hủy dán lệnh!' : 'Không mở được ô System Instructions!');
+        return false;
+      }
 
-    const live = await readLiveSysForEdit(tid);
-    if (!live) {
-      failTask(tid, TASK.abort ? 'Đã hủy dán lệnh' : 'Không mở được ô System Instructions');
-      toast(TASK.abort ? '⏹ Đã hủy dán lệnh!' : 'Không mở được ô System Instructions!');
-      return false;
-    }
+      let cur = normEol(live.text);
+      let movedCount = 0;
+      const dupNames = [];
 
-    let cur = normEol(live.text);
-    let movedCount = 0;
-    const dupNames = [];
-
-    for (const item of list) {
-      if (cur.includes(item.text)) {
-        if (CFG.dedupeMove) {
-          const res = stripSnippetFromText(cur, item.text);
-          cur = res.text;
-          if (res.removed > 0) movedCount++;
-        } else {
-          dupNames.push(item.name);
+      for (const item of list) {
+        if (cur.includes(item.text)) {
+          if (CFG.dedupeMove) {
+            const res = stripSnippetFromText(cur, item.text);
+            cur = res.text;
+            if (res.removed > 0) movedCount++;
+          } else {
+            dupNames.push(item.name);
+          }
         }
       }
+
+      if (dupNames.length > 0 && !CFG.dedupeMove) {
+        const okDup = confirm(
+          `Đã có sẵn ${dupNames.length} lệnh trong System Prompt (${dupNames.slice(0, 3).join(', ')}${dupNames.length > 3 ? '…' : ''}).\n\n` +
+          `Bấm OK để vẫn dán thêm bản mới, hoặc Hủy rồi bật “Tự gỡ bản cũ & dời sang vị trí mới”.`
+        );
+        if (!okDup) { failTask(tid, 'Đã hủy do lệnh trùng', false); return false; }
+      }
+
+      // Tự chụp Snapshot dự phòng trước khi ghi
+      if (live.text && live.text.length > 100) {
+        await BigStore.saveOrigBackup({
+          text: live.text, title: getChatTitle(), cid: expectedCid,
+          len: live.text.length, lines: countLinesFast(live.text), ts: Date.now()
+        }, `Trước khi dán ${list.length} lệnh`);
+      }
+
+      const topParts = list.filter(x => x.pos === 'top').map(x => x.text);
+      const botParts = list.filter(x => x.pos === 'bottom').map(x => x.text);
+      const core = cur.trim();
+
+      const blocks = [];
+      if (topParts.length) blocks.push(topParts.join('\n\n'));
+      if (core) blocks.push(core);
+      if (botParts.length) blocks.push(botParts.join('\n\n'));
+
+      updateTask(tid, 'Đang ghi nội dung vào System Prompt...');
+      const ok = await writeSystemPromptFast(blocks.join('\n\n'), live.ta, tid, expectedCid);
+      if (!ok) {
+        failTask(tid, 'Không ghi được vào ô System');
+        return false;
+      }
+
+      await waitForGoogleSaveIdle(tid);
+
+      const posDesc = topParts.length && botParts.length
+        ? `${topParts.length} Đầu + ${botParts.length} Cuối`
+        : (topParts.length ? `ĐẦU (${topParts.length})` : `CUỐI (${botParts.length})`);
+      const moveNote = movedCount ? ` · tự dời ${movedCount} lệnh trùng` : '';
+      const doneTxt = `Đã dán lệnh → ${posDesc}${moveNote}`;
+      finishTask(tid, doneTxt, true);
+      toast(`✓ ${doneTxt}!`, 3400);
+      return true;
+    } finally {
+      busy = false;
     }
-
-    if (dupNames.length > 0 && !CFG.dedupeMove) {
-      const okDup = confirm(
-        `Đã có sẵn ${dupNames.length} lệnh trong System Prompt (${dupNames.slice(0, 3).join(', ')}${dupNames.length > 3 ? '…' : ''}).\n\n` +
-        `Bấm OK để vẫn dán thêm bản mới, hoặc Hủy rồi bật “Tự gỡ bản cũ & dời sang vị trí mới”.`
-      );
-      if (!okDup) { failTask(tid, 'Đã hủy do lệnh trùng', false); return false; }
-    }
-
-    const topParts = list.filter(x => x.pos === 'top').map(x => x.text);
-    const botParts = list.filter(x => x.pos === 'bottom').map(x => x.text);
-    const core = cur.trim();
-
-    const blocks = [];
-    if (topParts.length) blocks.push(topParts.join('\n\n'));
-    if (core) blocks.push(core);
-    if (botParts.length) blocks.push(botParts.join('\n\n'));
-
-    updateTask(tid, 'Đang ghi nội dung vào System Prompt...');
-    const ok = await writeSystemPromptFast(blocks.join('\n\n'), live.ta, tid);
-    if (!ok) {
-      failTask(tid, 'Không ghi được vào ô System');
-      toast('Không ghi được vào ô System Instructions!');
-      return false;
-    }
-
-    await waitForGoogleSaveIdle(tid);
-
-    const posDesc = topParts.length && botParts.length
-      ? `${topParts.length} Đầu + ${botParts.length} Cuối`
-      : (topParts.length ? `ĐẦU (${topParts.length})` : `CUỐI (${botParts.length})`);
-    const moveNote = movedCount ? ` · tự dời ${movedCount} lệnh trùng` : '';
-    const doneTxt = `Đã dán lệnh → ${posDesc}${moveNote}`;
-    finishTask(tid, doneTxt, true);
-    toast(`✓ ${doneTxt}!`, 3400);
-    return true;
   }
 
   async function removeCommandsFromSys(entries) {
+    if (busy) { toast('⏳ Đang có tác vụ khác chạy — đợi xong nhé!'); return false; }
     const list = (entries || []).map(e => ({ name: e.name || 'Lệnh', text: normEol(e.text).trim() })).filter(e => e.text);
     if (!list.length) return false;
 
+    busy = true;
+    const expectedCid = getChatId();
     const tid = beginTask('Đang gỡ lệnh', 'Đang mở khung System Instructions...');
-    await yieldUI();
-
-    const live = await readLiveSysForEdit(tid);
-    if (!live) {
-      failTask(tid, 'Không mở được ô System');
-      toast('Không mở được ô System Instructions!');
-      return false;
-    }
-
-    let cur = normEol(live.text);
-    let removedCmds = 0;
-    for (const item of list) {
-      const res = stripSnippetFromText(cur, item.text);
-      if (res.removed > 0) {
-        cur = res.text;
-        removedCmds++;
+    try {
+      await yieldUI();
+      const live = await readLiveSysForEdit(tid, expectedCid);
+      if (!live) {
+        failTask(tid, 'Không mở được ô System');
+        toast('Không mở được ô System Instructions!');
+        return false;
       }
+
+      let cur = normEol(live.text);
+      let removedCmds = 0;
+      for (const item of list) {
+        const res = stripSnippetFromText(cur, item.text);
+        if (res.removed > 0) {
+          cur = res.text;
+          removedCmds++;
+        }
+      }
+      if (!removedCmds) {
+        failTask(tid, 'Không thấy lệnh này trong System', false);
+        toast('Không thấy lệnh này trong System Prompt hiện tại!');
+        return false;
+      }
+      if (live.text && live.text.length > 100) {
+        await BigStore.saveOrigBackup({
+          text: live.text, title: getChatTitle(), cid: expectedCid,
+          len: live.text.length, lines: countLinesFast(live.text), ts: Date.now()
+        }, `Trước khi gỡ ${removedCmds} lệnh`);
+      }
+      const ok = await writeSystemPromptFast(cur, live.ta, tid, expectedCid);
+      if (ok) {
+        await waitForGoogleSaveIdle(tid);
+        finishTask(tid, `Đã gỡ sạch ${removedCmds} lệnh khỏi System`, true);
+        toast(`🗑️ Đã gỡ sạch ${removedCmds} lệnh khỏi System Prompt!`);
+      } else {
+        failTask(tid, 'Lỗi khi ghi lại System');
+      }
+      return ok;
+    } finally {
+      busy = false;
     }
-    if (!removedCmds) {
-      failTask(tid, 'Không thấy lệnh này trong System', false);
-      toast('Không thấy lệnh này trong System Prompt hiện tại!');
-      return false;
+  }
+
+  /* ======================== 7B. DỌN SYSTEM INSTRUCTIONS LOCALSTORAGE & BACKUP JSON STUDIO ======================== */
+  function fmtBytes(bytes) {
+    const b = Math.max(0, Number(bytes) || 0);
+    if (b >= 1024 * 1024) return (b / (1024 * 1024)).toFixed(2) + ' MB';
+    if (b >= 1024) return (b / 1024).toFixed(1) + ' KB';
+    return b + ' B';
+  }
+
+  function downloadJsonBlob(obj, fname) {
+    const blob = new Blob([JSON.stringify(obj, null, 2)], { type: 'application/json;charset=utf-8' });
+    const u = URL.createObjectURL(blob);
+    const a = el('a', { href: u, download: fname, style: 'display:none;' });
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(u), 4000);
+  }
+
+  function getAiStudioSysLsStats() {
+    let raw = null;
+    try { raw = localStorage.getItem(AISTUDIO_SYS_LS_KEY); } catch (e) {}
+    if (raw == null) return { exists: false, bytes: 0, count: 0, untitledCount: 0, dupCount: 0, items: [], raw: '', parseErr: '' };
+    const bytes = (AISTUDIO_SYS_LS_KEY.length + raw.length) * 2;
+    try {
+      const arr = JSON.parse(raw);
+      if (!Array.isArray(arr)) return { exists: true, bytes, count: 0, untitledCount: 0, dupCount: 0, items: [], raw, parseErr: 'Không phải mảng JSON' };
+      const seen = new Set();
+      let untitledCount = 0, dupCount = 0;
+      const items = arr.map((it, idx) => {
+        const title = String((it && (it.title || it.name || it.displayName)) || '').trim();
+        const text = String((it && (it.text || it.content || it.systemInstruction || (it.parts && it.parts[0] && it.parts[0].text))) || '').trim();
+        const isUntitled = !title || /^untitled/i.test(title);
+        if (isUntitled) untitledCount++;
+        const key = text || ('__e_' + idx);
+        const isDup = seen.has(key);
+        if (isDup) dupCount++;
+        else seen.add(key);
+        return { idx, title, text, isUntitled, isDup, rawItem: it };
+      });
+      return { exists: true, bytes, count: arr.length, untitledCount, dupCount, items, raw, parseErr: '' };
+    } catch (e) {
+      return { exists: true, bytes, count: 0, untitledCount: 0, dupCount: 0, items: [], raw, parseErr: e && e.message || String(e) };
     }
-    const ok = await writeSystemPromptFast(cur, live.ta, tid);
-    if (ok) {
-      await waitForGoogleSaveIdle(tid);
-      finishTask(tid, `Đã gỡ sạch ${removedCmds} lệnh khỏi System`, true);
-      toast(`🗑️ Đã gỡ sạch ${removedCmds} lệnh khỏi System Prompt!`);
-    } else {
-      failTask(tid, 'Lỗi khi ghi lại System');
+  }
+
+  let sphSysCleanModal = null;
+  function openSysLsCleanerModal(onDone) {
+    if (sphSysCleanModal) { sphSysCleanModal.remove(); sphSysCleanModal = null; }
+    const bd = el('div', { class: 'sph-bd' });
+
+    const commitArr = (nextItems, msg) => {
+      const before = getAiStudioSysLsStats().bytes;
+      let oldRaw = null;
+      try { oldRaw = localStorage.getItem(AISTUDIO_SYS_LS_KEY); } catch (e) {}
+      try {
+        if (!nextItems.length) {
+          localStorage.removeItem(AISTUDIO_SYS_LS_KEY);
+        } else {
+          const s = JSON.stringify(nextItems);
+          localStorage.removeItem(AISTUDIO_SYS_LS_KEY);
+          try { localStorage.setItem(AISTUDIO_SYS_LS_KEY, s); }
+          catch (err) {
+            if (oldRaw != null) { try { localStorage.setItem(AISTUDIO_SYS_LS_KEY, oldRaw); } catch (e2) {} }
+            throw err;
+          }
+        }
+        const freed = Math.max(0, before - getAiStudioSysLsStats().bytes);
+        renderBody();
+        if (typeof onDone === 'function') onDone();
+        toast(`✓ ${msg} (giải phóng ${fmtBytes(freed)}). Tải lại trang để AI Studio cập nhật!`, 4200);
+      } catch (e) {
+        toast('⚠️ Không ghi được localStorage: ' + (e && e.message || e), 4000);
+      }
+    };
+
+    const renderBody = () => {
+      const st = getAiStudioSysLsStats();
+      bd.replaceChildren(
+        el('p', { class: 'sph-hint' }, `Chỉ dọn danh sách mẫu lưu cục bộ trên trình duyệt (${AISTUDIO_SYS_LS_KEY}) — KHÔNG làm mất System Prompt đã lưu trong các phiên chat trên Google Drive.`)
+      );
+      if (!st.exists || (!st.count && !st.parseErr)) {
+        bd.append(el('div', { class: 'sph-stat', style: 'text-align:center;' }, '✅ Kho mẫu System Instructions cục bộ đang trống (0 KB)!'));
+        return;
+      }
+      bd.append(
+        el('div', { class: 'sph-stat' },
+          el('b', {}, `Dung lượng hiện tại: ${fmtBytes(st.bytes)}`),
+          el('br', {}),
+          st.parseErr ? `⚠️ Dữ liệu JSON lỗi: ${st.parseErr}` : `${st.count} mẫu · ${st.untitledCount} Untitled · ${st.dupCount} bản trùng`
+        ),
+        el('div', { class: 'sph-row' },
+          el('button', {
+            class: 'sph-btn pri sm', style: 'flex:1;', type: 'button',
+            onclick: () => {
+              const u = URL.createObjectURL(new Blob([st.raw], { type: 'application/json;charset=utf-8' }));
+              const a = el('a', { href: u, download: `aistudio-sysinstr-${new Date().toISOString().slice(0, 10)}.json`, style: 'display:none;' });
+              document.body.append(a); a.click(); a.remove();
+              setTimeout(() => URL.revokeObjectURL(u), 4000);
+              toast(`✓ Đã tải dự phòng (${fmtBytes(st.bytes)})!`);
+            }
+          }, '💾 Tải dự phòng .JSON'),
+          !st.parseErr ? el('button', {
+            class: 'sph-btn sm', style: 'flex:1;', type: 'button', disabled: st.dupCount === 0,
+            onclick: () => {
+              if (!confirm(`Lọc bỏ ${st.dupCount} mẫu nội dung trùng lặp (ưu tiên giữ bản có đặt tên)?`)) return;
+              const byTxt = new Map();
+              st.items.forEach(it => {
+                const k = it.text || ('__e_' + it.idx);
+                const prev = byTxt.get(k);
+                if (!prev || (prev.isUntitled && !it.isUntitled)) byTxt.set(k, it);
+              });
+              const kept = Array.from(byTxt.values()).sort((a, b) => a.idx - b.idx).map(x => x.rawItem);
+              commitArr(kept, `Đã lọc trùng còn ${kept.length}/${st.count} mẫu`);
+            }
+          }, `✨ Lọc trùng (${st.dupCount})`) : null
+        ),
+        el('div', { class: 'sph-row' },
+          !st.parseErr ? el('button', {
+            class: 'sph-btn del sm', style: 'flex:1;', type: 'button', disabled: st.untitledCount === 0,
+            onclick: () => {
+              if (!confirm(`Xóa toàn bộ ${st.untitledCount} mẫu Untitled (giữ lại ${st.count - st.untitledCount} mẫu đã đặt tên)?`)) return;
+              const kept = st.items.filter(it => !it.isUntitled).map(x => x.rawItem);
+              commitArr(kept, `Đã xóa ${st.untitledCount} mẫu Untitled`);
+            }
+          }, `🧹 Xóa hết Untitled (${st.untitledCount})`) : null,
+          el('button', {
+            class: 'sph-btn del sm', style: 'flex:1;', type: 'button',
+            onclick: () => {
+              if (!confirm(`Xóa sạch khóa ${AISTUDIO_SYS_LS_KEY} (${fmtBytes(st.bytes)}) để giải phóng localStorage?`)) return;
+              commitArr([], 'Đã dọn sạch mẫu cục bộ');
+            }
+          }, '🗑️ Dọn sạch toàn bộ')
+        )
+      );
+    };
+
+    renderBody();
+    sphSysCleanModal = el('div', {
+      class: 'sph-sub-backdrop', 'data-sph': '1',
+      onclick: e => { if (e.target === sphSysCleanModal) { sphSysCleanModal.remove(); sphSysCleanModal = null; } }
+    },
+      el('div', { class: 'sph-card', style: 'width:min(430px,95vw);' },
+        el('div', { class: 'sph-hd' },
+          el('b', {}, '🧹 Dọn mẫu System Instructions (localStorage)'),
+          el('button', { class: 'sph-btn sm', type: 'button', onclick: () => { sphSysCleanModal.remove(); sphSysCleanModal = null; } }, '✕')
+        ),
+        bd
+      )
+    );
+    document.body.append(sphSysCleanModal);
+  }
+
+  function exportStudioBackupJson() {
+    const obj = {
+      schema: 'sph_studio_backup_v1',
+      version: APP_VER,
+      exportedAt: new Date().toISOString(),
+      cfg: Object.assign({}, CFG),
+      localCmds: LOCAL_CMDS.slice(0, 300),
+      cmdQueue: CMD_QUEUE.slice(0, 100),
+      cmdPresets: CMD_PRESETS.slice(0, 24)
+    };
+    downloadJsonBlob(obj, `prompt-studio-backup-${new Date().toISOString().slice(0, 10)}.json`);
+    toast(`💾 Đã xuất sao lưu (${LOCAL_CMDS.length} lệnh máy · ${CMD_PRESETS.length} bộ lệnh)!`);
+  }
+
+  async function importStudioBackupJson(file, mode = 'merge') {
+    if (!file) return;
+    if (file.size > 5 * 1024 * 1024) { toast('⚠️ File backup vượt quá 5 MB!'); return; }
+    try {
+      const parsed = JSON.parse(await readFileAsText(file));
+      if (!parsed || parsed.schema !== 'sph_studio_backup_v1') {
+        toast('⚠️ Không đúng định dạng file sao lưu Prompt Studio!');
+        return;
+      }
+      const impLocal = Array.isArray(parsed.localCmds)
+        ? parsed.localCmds.filter(x => x && typeof x.name === 'string' && typeof x.text === 'string' && x.name.trim() && x.text.trim())
+            .map(x => ({ id: String(x.id || uid()), name: x.name.trim().slice(0, 120), text: x.text })).slice(0, 300)
+        : [];
+      const impQueue = Array.isArray(parsed.cmdQueue)
+        ? parsed.cmdQueue.filter(x => x && typeof x.text === 'string' && x.text.trim())
+            .map(x => ({ id: String(x.id || uid()), name: String(x.name || 'Lệnh').slice(0, 120), text: x.text, pos: x.pos === 'top' ? 'top' : 'bottom' })).slice(0, 100)
+        : [];
+      const impPresets = Array.isArray(parsed.cmdPresets)
+        ? parsed.cmdPresets.filter(p => p && typeof p.name === 'string' && Array.isArray(p.items))
+            .map(p => ({
+              id: String(p.id || uid()),
+              name: p.name.trim().slice(0, 60),
+              ts: Number(p.ts) || Date.now(),
+              items: p.items.filter(x => x && typeof x.text === 'string' && x.text.trim())
+                .map(x => ({ id: String(x.id || uid()), name: String(x.name || 'Lệnh').slice(0, 120), text: x.text, pos: x.pos === 'top' ? 'top' : 'bottom' }))
+            })).filter(p => p.name && p.items.length).slice(0, 24)
+        : [];
+
+      const isReplace = mode === 'replace';
+      if (!confirm(
+        `📥 Nhập sao lưu Prompt Studio (${isReplace ? 'THAY THẾ' : 'GỘP'}):
+` +
+        `• Lệnh lưu trên máy: ${impLocal.length}
+` +
+        `• Bộ lệnh mẫu (Presets): ${impPresets.length}
+` +
+        `• Hàng đợi lệnh: ${impQueue.length}
+
+Tiếp tục?`
+      )) return;
+
+      if (parsed.cfg && typeof parsed.cfg === 'object') {
+        const allowKeys = ['sheetUrl', 'insertPos', 'freezeSys', 'turboRender', 'dedupeMove', 'stripComments', 'collapseLines', 'bellOn', 'bellType', 'bellVol', 'bgAudioKeep', 'waitGoogleSave', 'launchMode', 'annOn'];
+        allowKeys.forEach(k => { if (k in parsed.cfg) CFG[k] = parsed.cfg[k]; });
+        saveCfg();
+        applyPerfAttrs();
+      }
+      if (isReplace) {
+        LOCAL_CMDS = impLocal;
+        CMD_PRESETS = impPresets;
+        CMD_QUEUE = impQueue;
+      } else {
+        const seenTxt = new Set(LOCAL_CMDS.map(x => normEol(x.text).trim()));
+        impLocal.forEach(x => { const k = normEol(x.text).trim(); if (!seenTxt.has(k)) { LOCAL_CMDS.push(x); seenTxt.add(k); } });
+        const seenP = new Set(CMD_PRESETS.map(p => p.name.toLowerCase()));
+        impPresets.forEach(p => { if (!seenP.has(p.name.toLowerCase())) { CMD_PRESETS.push(p); seenP.add(p.name.toLowerCase()); } });
+        if (!CMD_QUEUE.length && impQueue.length) CMD_QUEUE = impQueue;
+      }
+      Store.set(LS_LOCAL_CMDS, LOCAL_CMDS);
+      savePresets();
+      saveQueue();
+      syncLaunchButtons();
+      toast(`✓ Đã ${isReplace ? 'khôi phục' : 'gộp'} sao lưu Prompt Studio thành công!`);
+      if (modalEl) openModal();
+    } catch (e) {
+      toast('⚠️ File JSON lỗi: ' + (e && e.message || e), 4000);
     }
-    return ok;
   }
 
   /* ======================== 8. CSS FREEZE CỨNG + TURBO RENDER + THANH TRẠNG THÁI + GIAO DIỆN ======================== */
@@ -2965,11 +3468,22 @@
     html[data-sph-freeze="1"]:not([data-sph-sys-unlocked="1"]) .system-instructions-card:not([data-sph-short="1"]) textarea,
     html[data-sph-freeze="1"]:not([data-sph-sys-unlocked="1"]) [data-sph-sys-host="1"]:not([data-sph-short="1"]) textarea,
     html[data-sph-freeze="1"]:not([data-sph-sys-unlocked="1"]) textarea[aria-label="System instructions"]:not([data-sph-short="1"]),
-    html[data-sph-freeze="1"]:not([data-sph-sys-unlocked="1"]) textarea.cdk-textarea-autosize-measurer {
+    html[data-sph-freeze="1"]:not([data-sph-sys-unlocked="1"]) ms-system-instructions:not([data-sph-short="1"]) textarea.cdk-textarea-autosize-measurer,
+    html[data-sph-freeze="1"]:not([data-sph-sys-unlocked="1"]) .system-instructions-card:not([data-sph-short="1"]) textarea.cdk-textarea-autosize-measurer,
+    html[data-sph-freeze="1"]:not([data-sph-sys-unlocked="1"]) [data-sph-sys-host="1"]:not([data-sph-short="1"]) textarea.cdk-textarea-autosize-measurer {
       display: none !important;
       height: 0 !important;
       contain: strict !important;
       content-visibility: hidden !important;
+    }
+
+    /* Khi người dùng bấm Mở sửa tạm: gỡ contain để cdkTextareaAutosize không bị giật nhảy chiều cao */
+    html[data-sph-sys-unlocked="1"] ms-system-instructions,
+    html[data-sph-sys-unlocked="1"] .system-instructions-card,
+    html[data-sph-sys-unlocked="1"] [data-sph-sys-host="1"],
+    html[data-sph-sys-unlocked="1"] ms-right-side-panel,
+    html[data-sph-sys-unlocked="1"] ms-run-settings {
+      contain: none !important;
     }
 
     html[data-sph-turbo="1"] ms-chat-turn {
@@ -2977,18 +3491,24 @@
       contain: layout style !important;
       contain-intrinsic-size: auto 220px !important;
     }
-    html[data-sph-turbo="1"] ms-right-side-panel,
-    html[data-sph-turbo="1"] ms-run-settings {
-      contain: layout style !important;
+    html[data-sph-turbo="1"]:not([data-sph-sys-unlocked="1"]) ms-right-side-panel,
+    html[data-sph-turbo="1"]:not([data-sph-sys-unlocked="1"]) ms-run-settings {
+      contain: style !important;
       transition: none !important;
       animation: none !important;
     }
 
     .sph-freeze-bar {
       display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px;
+      flex: 0 0 auto !important; flex-shrink: 0 !important;
       padding: 8px 10px; margin: 4px 0 6px; border-radius: 10px;
       background: #1B192E; border: 1.3px dashed #E2C275; color: #F5E6C4;
       font: 700 11.5px/1.35 system-ui, -apple-system, sans-serif;
+    }
+    .sph-in-sys {
+      display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 999px;
+      background: rgba(74, 222, 128, 0.16); border: 1px solid rgba(74, 222, 128, 0.55);
+      color: #86EFAC; font-size: 9.5px; font-weight: 800; margin-left: 5px; vertical-align: middle;
     }
 
     #sph-task-bar, #sph-dl-bar {
@@ -3217,6 +3737,8 @@
   let cachedSections = [];
   let cachedSecSourceTitle = '';
   let cachedSecFullText = '';
+  let cachedSecChatId = '';
+  let cachedSecFromFile = false;
   let cachedThinkingOpts = [];
   let cachedThinkingModel = '';
   const checkedSecIdx = new Set();
@@ -3228,7 +3750,6 @@
   function openModal(forceTab) {
     if (forceTab) { CFG.activeTab = forceTab; saveCfg(); }
     closeModal();
-    primePiP();
     getAudioCtx();
 
     const tabsBar = el('div', { class: 'sph-tabs' });
@@ -3742,6 +4263,25 @@
         ),
         el('p', { class: 'sph-hint' }, `Tự động cập nhật & nhận bản vá CSS từ kho GitHub CielHaka/promt_studio (${AUTHOR}).`)
       ));
+
+      const bkMergeInp = el('input', {
+        type: 'file', accept: 'application/json,.json', style: 'display:none;',
+        onchange: () => { if (bkMergeInp.files && bkMergeInp.files[0]) importStudioBackupJson(bkMergeInp.files[0], 'merge'); bkMergeInp.value = ''; }
+      });
+      const bkRepInp = el('input', {
+        type: 'file', accept: 'application/json,.json', style: 'display:none;',
+        onchange: () => { if (bkRepInp.files && bkRepInp.files[0]) importStudioBackupJson(bkRepInp.files[0], 'replace'); bkRepInp.value = ''; }
+      });
+      body.append(el('div', { class: 'sph-sec' },
+        el('div', { class: 'sph-sec-t' }, '💾 Sao lưu & Khôi phục cấu hình Prompt Studio (JSON)'),
+        el('p', { class: 'sph-hint' }, `Lưu/chuyển toàn bộ ${LOCAL_CMDS.length} lệnh tự lưu, ${CMD_PRESETS.length} bộ lệnh mẫu, hàng đợi và cài đặt sang máy khác.`),
+        bkMergeInp, bkRepInp,
+        el('div', { class: 'sph-row' },
+          el('button', { class: 'sph-btn pri sm', style: 'flex:1;', type: 'button', onclick: exportStudioBackupJson }, '⬇️ Xuất JSON'),
+          el('button', { class: 'sph-btn sm', style: 'flex:1;', type: 'button', onclick: () => bkMergeInp.click() }, '📥 Nhập & Gộp'),
+          el('button', { class: 'sph-btn sm', style: 'flex:1;', type: 'button', onclick: () => bkRepInp.click() }, '🔄 Thay thế')
+        )
+      ));
     };
 
     /* ----- TAB 2: 📤 HÚT · XUẤT / NHẬP .TXT ----- */
@@ -3796,22 +4336,36 @@
           const f = fileInp.files && fileInp.files[0];
           fileInp.value = '';
           if (!f) return;
+          if (busy) { toast('⏳ Đang có tác vụ khác chạy — đợi xong nhé!'); return; }
           toast('⏳ Đang đọc file .TXT...', 4000);
           await yieldUI();
+          busy = true;
+          const expectedCid = getChatId();
           try {
             const raw = await readFileAsText(f);
             const clean = raw.charCodeAt(0) === 0xFEFF ? raw.slice(1) : raw;
             if (!clean || !/\S/.test(clean)) { toast('File .txt đang trống!'); return; }
             const len = clean.length;
             const lines = countLinesFast(clean);
-            if (!confirm(`Nhập file “${f.name}” (${formatMetaStats(len, lines)}) và THAY TOÀN BỘ System Prompt của phòng chat này?`)) return;
+            if (!confirm(`Nhập file “${f.name}” (${formatMetaStats(len, lines)}) và THAY TOÀN BỘ System Prompt của phòng chat này?\n(Bản hiện tại sẽ tự sao lưu thành Snapshot để khôi phục 1 chạm.)`)) return;
 
-            const tid = beginTask(`Đang nhập ${f.name}`, 'Đang mở khung & nạp System Prompt (có thể chuyển app)...');
+            const tid = beginTask(`Đang nhập ${f.name}`, 'Tự sao lưu bản cũ & mở khung System...');
             await yieldUI();
-            const ok = await writeSystemPromptFast(clean, null, tid);
-            if (!ok) {
+            const live = await readLiveSysForEdit(tid, expectedCid);
+            if (!live) {
               failTask(tid, 'Không mở được ô System');
               toast('Không mở được ô System Instructions!');
+              return;
+            }
+            if (live.text && live.text.length > 100) {
+              await BigStore.saveOrigBackup({
+                text: live.text, title: getChatTitle(), cid: expectedCid,
+                len: live.text.length, lines: countLinesFast(live.text), ts: Date.now()
+              }, `Trước khi nhập ${f.name}`);
+            }
+            const ok = await writeSystemPromptFast(clean, live.ta, tid, expectedCid);
+            if (!ok) {
+              failTask(tid, 'Ghi vào ô System thất bại');
               return;
             }
             await BigStore.savePkg({ text: clean, title: f.name.replace(/\.(txt|md)$/i, ''), len, lines, ts: Date.now() });
@@ -3821,6 +4375,8 @@
             if (modalEl) renderAll();
           } catch (e) {
             toast('Lỗi đọc file: ' + (e.message || e));
+          } finally {
+            busy = false;
           }
         }
       });
@@ -3847,20 +4403,33 @@
             el('button', {
               class: 'sph-btn', type: 'button', disabled: !hasSaved,
               onclick: async () => {
+                if (busy) { toast('⏳ Đang có tác vụ khác chạy!'); return; }
                 const pkg = await BigStore.loadPkg();
                 if (!pkg || !pkg.text) { toast('Chưa có bản hút trong bộ nhớ!'); return; }
-                if (!confirm(`Thay toàn bộ System Prompt bằng bản đã hút “${pkg.title || 'System Prompt'}” (${formatMetaStats(pkg.len, pkg.lines)})?`)) return;
-                const tid = beginTask('Đang nạp từ bản hút', 'Có thể sang app khác — xong sẽ kêu chuông!');
-                await yieldUI();
-                const ok = await writeSystemPromptFast(pkg.text, null, tid);
-                if (ok) {
-                  await waitForGoogleSaveIdle(tid);
-                  finishTask(tid, 'Đã thay System Prompt xong!', true);
-                  toast('🔔 Đã thay System Prompt thành công!');
-                } else {
-                  failTask(tid, 'Không mở được ô System');
-                  toast('Không mở được ô System Instructions!');
-                }
+                if (!confirm(`Thay toàn bộ System Prompt bằng bản đã hút “${pkg.title || 'System Prompt'}” (${formatMetaStats(pkg.len, pkg.lines)})?\n(Bản hiện tại sẽ tự sao lưu thành Snapshot.)`)) return;
+                busy = true;
+                const expectedCid = getChatId();
+                const tid = beginTask('Đang nạp từ bản hút', 'Tự sao lưu bản cũ & mở khung System...');
+                try {
+                  await yieldUI();
+                  const live = await readLiveSysForEdit(tid, expectedCid);
+                  if (!live) { failTask(tid, 'Không mở được ô System'); toast('Không mở được ô System Instructions!'); return; }
+                  if (live.text && live.text.length > 100) {
+                    await BigStore.saveOrigBackup({
+                      text: live.text, title: getChatTitle(), cid: expectedCid,
+                      len: live.text.length, lines: countLinesFast(live.text), ts: Date.now()
+                    }, 'Trước khi thay từ bản hút');
+                  }
+                  const ok = await writeSystemPromptFast(pkg.text, live.ta, tid, expectedCid);
+                  if (ok) {
+                    await waitForGoogleSaveIdle(tid);
+                    finishTask(tid, 'Đã thay System Prompt xong!', true);
+                    toast('🔔 Đã thay System Prompt thành công!');
+                    if (modalEl) renderAll();
+                  } else {
+                    failTask(tid, 'Không ghi được vào ô System');
+                  }
+                } finally { busy = false; }
               }
             }, hasSaved ? '⚡ Thay từ bản hút' : '⚡ Chưa có bản hút')
           ),
@@ -3868,29 +4437,52 @@
             el('button', {
               class: 'sph-btn del', type: 'button',
               onclick: async () => {
-                if (!confirm('Xoá trắng toàn bộ nội dung trong ô System Instructions?\n(Bản hiện tại sẽ tự động sao lưu trước ở Tab ✂️ Giảm Tok để khôi phục 1 chạm.)')) return;
+                if (busy) { toast('⏳ Đang có tác vụ khác chạy!'); return; }
+                if (!confirm('Xoá trắng toàn bộ nội dung trong ô System Instructions?\n(Bản hiện tại sẽ tự sao lưu thành Snapshot ở Tab ✂️ Giảm Tok để khôi phục 1 chạm.)')) return;
+                busy = true;
+                const expectedCid = getChatId();
                 const tid = beginTask('Đang xoá trắng System', 'Tự sao lưu trước khi xoá...');
-                const live = await readLiveSysForEdit(tid);
-                if (!live) { failTask(tid, 'Không mở được ô System'); toast('Không tìm thấy ô System Instructions!'); return; }
-                if (live.text && live.text.length > 200) {
-                  await BigStore.saveOrigBackup({
-                    text: live.text, title: getChatTitle(),
-                    len: live.text.length, lines: countLinesFast(live.text), ts: Date.now()
-                  });
-                }
-                const ok = await writeSystemPromptFast('', live.ta, tid);
-                if (ok) {
-                  await waitForGoogleSaveIdle(tid);
-                  finishTask(tid, 'Đã xoá trắng (có bản dự phòng)', true);
-                  toast('🧹 Đã xoá trắng System Prompt (đã tự sao lưu dự phòng)!');
-                  if (modalEl) renderAll();
-                } else {
-                  failTask(tid, 'Không ghi được vào ô System');
-                }
+                try {
+                  const live = await readLiveSysForEdit(tid, expectedCid);
+                  if (!live) { failTask(tid, 'Không mở được ô System'); toast('Không tìm thấy ô System Instructions!'); return; }
+                  if (live.text && live.text.length > 100) {
+                    await BigStore.saveOrigBackup({
+                      text: live.text, title: getChatTitle(), cid: expectedCid,
+                      len: live.text.length, lines: countLinesFast(live.text), ts: Date.now()
+                    }, 'Trước khi xoá trắng');
+                  }
+                  const ok = await writeSystemPromptFast('', live.ta, tid, expectedCid);
+                  if (ok) {
+                    await waitForGoogleSaveIdle(tid);
+                    finishTask(tid, 'Đã xoá trắng (có Snapshot dự phòng)', true);
+                    toast('🧹 Đã xoá trắng System Prompt (đã tự sao lưu Snapshot)!');
+                    if (modalEl) renderAll();
+                  } else {
+                    failTask(tid, 'Không ghi được vào ô System');
+                  }
+                } finally { busy = false; }
               }
             }, '🧹 Xoá trắng System (tự sao lưu trước)')
           )
-        )
+        ),
+        (() => {
+          const lsSt = getAiStudioSysLsStats();
+          return el('div', { class: 'sph-sec' },
+            el('div', { class: 'sph-sec-t' },
+              el('span', {}, '3. 🧹 Dọn mẫu Untitled trên localStorage'),
+              el('span', { class: 'sph-pill' }, fmtBytes(lsSt.bytes))
+            ),
+            el('p', { class: 'sph-hint' }, lsSt.exists
+              ? `AI Studio đang lưu cục bộ ${lsSt.count} mẫu (${lsSt.untitledCount} Untitled · ${lsSt.dupCount} trùng). Xóa bớt để tránh đầy trần bộ nhớ trình duyệt.`
+              : 'Kho mẫu cục bộ của AI Studio đang sạch (0 KB).'),
+            el('div', { class: 'sph-row' },
+              el('button', {
+                class: 'sph-btn sm' + (lsSt.bytes > 500 * 1024 ? ' pri' : ''), style: 'flex:1;', type: 'button',
+                onclick: () => openSysLsCleanerModal(() => { if (modalEl) renderAll(); })
+              }, lsSt.exists ? `🧹 Mở trình dọn (${lsSt.count} mẫu · ${fmtBytes(lsSt.bytes)})` : '🧹 Kiểm tra mẫu cục bộ')
+            )
+          );
+        })()
       );
 
       if (hasSaved) {
@@ -3973,9 +4565,21 @@
         return null;
       };
 
+      const curCidOpt = getChatId();
+      if (!cachedSecFromFile && cachedSecChatId && cachedSecChatId !== curCidOpt) {
+        cachedSections = [];
+        cachedSecFullText = '';
+        cachedSecSourceTitle = '';
+        checkedSecIdx.clear();
+      }
+
       const stripCb = el('input', {
         type: 'checkbox', checked: !!CFG.stripComments,
         onchange: () => { CFG.stripComments = stripCb.checked; saveCfg(); }
+      });
+      const lineCb = el('input', {
+        type: 'checkbox', checked: !!CFG.collapseLines,
+        onchange: () => { CFG.collapseLines = lineCb.checked; saveCfg(); }
       });
       const minStatBox = el('div', { class: 'sph-stat', style: 'display:none;' });
       const minActRow = el('div', { class: 'sph-row', style: 'display:none;' });
@@ -3984,13 +4588,14 @@
         onclick: async () => {
           if (busy) return;
           busy = true;
+          const expectedCid = getChatId();
           btnMin.disabled = true; btnMin.textContent = '⏳ Đang nén ngầm...';
           const tid = beginTask('Đang nén rác Prompt', 'Chạy trên Worker luồng ngầm...');
           await yieldUI();
           try {
             const src = await loadSourceForOpt(null, tid);
             if (!src) { failTask(tid, 'Chưa có Prompt', false); return; }
-            const minified = await runOffThread('minify', { text: src.text, stripComments: CFG.stripComments });
+            const minified = await runOffThread('minify', { text: src.text, stripComments: CFG.stripComments, collapseLines: CFG.collapseLines });
             const savedChars = src.text.length - minified.length;
             const savedTok = estTokens(savedChars);
             const pct = src.text.length ? ((savedChars / src.text.length) * 100).toFixed(1) : '0.0';
@@ -4001,18 +4606,22 @@
               el('button', {
                 class: 'sph-btn pri sm', style: 'flex:1;', type: 'button',
                 onclick: async () => {
-                  if (!confirm(`Áp bản đã nén (giảm ≈${savedTok.toLocaleString('vi-VN')} token) vào System Prompt?\n(Bản gốc sẽ tự sao lưu để khôi phục bất cứ lúc nào.)`)) return;
-                  const t2 = beginTask('Đang nạp bản đã nén', 'Ghi vào System & đợi Google lưu...');
-                  await BigStore.saveOrigBackup({ text: src.text, title: src.title, len: src.text.length, lines: countLinesFast(src.text), ts: Date.now() });
-                  const ok = await writeSystemPromptFast(minified, null, t2);
-                  if (ok) {
-                    await waitForGoogleSaveIdle(t2);
-                    finishTask(t2, 'Đã nạp bản nén xong!', true);
-                    toast('🔔 Đã nạp bản nén vào System Prompt!');
-                    if (modalEl) renderAll();
-                  } else {
-                    failTask(t2, 'Lỗi nạp bản nén');
-                  }
+                  if (busy) { toast('⏳ Đang có tác vụ khác chạy!'); return; }
+                  if (!confirm(`Áp bản đã nén (giảm ≈${savedTok.toLocaleString('vi-VN')} token) vào System Prompt?\n(Bản gốc sẽ tự lưu thành Snapshot để khôi phục bất cứ lúc nào.)`)) return;
+                  busy = true;
+                  const t2 = beginTask('Đang nạp bản đã nén', 'Lưu Snapshot & ghi vào System...');
+                  try {
+                    await BigStore.saveOrigBackup({ text: src.text, title: src.title, cid: expectedCid, len: src.text.length, lines: countLinesFast(src.text), ts: Date.now() }, 'Trước khi nén rác');
+                    const ok = await writeSystemPromptFast(minified, null, t2, expectedCid);
+                    if (ok) {
+                      await waitForGoogleSaveIdle(t2);
+                      finishTask(t2, 'Đã nạp bản nén xong!', true);
+                      toast('🔔 Đã nạp bản nén vào System Prompt!');
+                      if (modalEl) renderAll();
+                    } else {
+                      failTask(t2, 'Lỗi nạp bản nén');
+                    }
+                  } finally { busy = false; }
                 }
               }, '⚡ Nạp vào System Prompt'),
               el('button', {
@@ -4034,7 +4643,10 @@
 
       body.append(el('div', { class: 'sph-sec' },
         el('div', { class: 'sph-sec-t' }, '1. 🗜️ Nén rác định dạng (Chạy luồng ngầm)'),
-        el('p', { class: 'sph-hint' }, 'Gom dòng trống thừa, xoá khoảng trắng cuối dòng, rút gọn đường kẻ trang trí dài (════, ----, ••••).'),
+        el('p', { class: 'sph-hint' }, 'Gom dòng trống thừa, xoá khoảng trắng cuối dòng (bảo toàn khung code ~~~ / ``` và tiêu đề Markdown).'),
+        el('label', { style: 'display:flex;align-items:center;gap:6px;font-size:11.5px;cursor:pointer;' },
+          lineCb, el('span', {}, 'Rút gọn đường kẻ trang trí dài (════, ────, •••• ngoài khối code)')
+        ),
         el('label', { style: 'display:flex;align-items:center;gap:6px;font-size:11.5px;cursor:pointer;' },
           stripCb, el('span', {}, 'Xoá luôn ghi chú ẩn dạng <!-- ... -->')
         ),
@@ -4049,20 +4661,26 @@
           const f = loreFileInp.files && loreFileInp.files[0];
           loreFileInp.value = '';
           if (!f) return;
+          if (busy) { toast('⏳ Đang có tác vụ khác chạy!'); return; }
+          busy = true;
           const tid = beginTask('Đang tách Lorebook từ file', f.name);
-          const src = await loadSourceForOpt(f, tid);
-          if (src) await buildSectionList(src, tid);
-          else failTask(tid, 'File trống', false);
+          try {
+            const src = await loadSourceForOpt(f, tid);
+            if (src) await buildSectionList(src, tid, true);
+            else failTask(tid, 'File trống', false);
+          } finally { busy = false; }
         }
       });
 
       const secHost = el('div', { style: 'display:flex;flex-direction:column;gap:7px;' });
 
-      const buildSectionList = async (src, tid = 0) => {
+      const buildSectionList = async (src, tid = 0, fromFile = false) => {
         if (tid) updateTask(tid, 'Đang phân tích mục lục Lorebook...');
         await yieldUI();
         cachedSecFullText = src.text;
         cachedSecSourceTitle = src.title;
+        cachedSecChatId = getChatId();
+        cachedSecFromFile = !!fromFile;
         cachedSections = await runOffThread('sections', { text: src.text });
         checkedSecIdx.clear();
         cachedSections.forEach(s => checkedSecIdx.add(s.idx));
@@ -4134,24 +4752,29 @@
             el('button', {
               class: 'sph-btn pri', type: 'button',
               onclick: async () => {
+                if (busy) { toast('⏳ Đang có tác vụ khác chạy!'); return; }
                 const picked = calcPicked();
                 if (!picked.length) { toast('Hãy tick ít nhất 1 mục!'); return; }
                 const merged = picked.map(s => s.text).join('\n\n');
-                if (!confirm(`Nạp ${picked.length}/${cachedSections.length} mục đã chọn (≈${estTokens(merged.length).toLocaleString('vi-VN')} token) vào System Prompt?\n(Bản gốc đầy đủ sẽ tự sao lưu để khôi phục 1 chạm.)`)) return;
-                const tid = beginTask(`Đang nạp ${picked.length} mục gọn`, 'Ghi vào System & đợi Google lưu...');
-                await BigStore.saveOrigBackup({
-                  text: cachedSecFullText, title: cachedSecSourceTitle,
-                  len: cachedSecFullText.length, lines: countLinesFast(cachedSecFullText), ts: Date.now()
-                });
-                const ok = await writeSystemPromptFast(merged, null, tid);
-                if (ok) {
-                  await waitForGoogleSaveIdle(tid);
-                  finishTask(tid, `Đã nạp bản gọn (${picked.length} mục)!`, true);
-                  toast(`🔔 Đã nạp bản rút gọn (${picked.length} mục) vào System Prompt!`);
-                  if (modalEl) renderAll();
-                } else {
-                  failTask(tid, 'Không mở được ô System');
-                }
+                const expectedCid = getChatId();
+                if (!confirm(`Nạp ${picked.length}/${cachedSections.length} mục đã chọn (≈${estTokens(merged.length).toLocaleString('vi-VN')} token) vào System Prompt?\n(Bản gốc đầy đủ sẽ tự lưu thành Snapshot để khôi phục 1 chạm.)`)) return;
+                busy = true;
+                const tid = beginTask(`Đang nạp ${picked.length} mục gọn`, 'Lưu Snapshot & ghi vào System...');
+                try {
+                  await BigStore.saveOrigBackup({
+                    text: cachedSecFullText, title: cachedSecSourceTitle, cid: expectedCid,
+                    len: cachedSecFullText.length, lines: countLinesFast(cachedSecFullText), ts: Date.now()
+                  }, `Trước khi cắt còn ${picked.length}/${cachedSections.length} mục`);
+                  const ok = await writeSystemPromptFast(merged, null, tid, expectedCid);
+                  if (ok) {
+                    await waitForGoogleSaveIdle(tid);
+                    finishTask(tid, `Đã nạp bản gọn (${picked.length} mục)!`, true);
+                    toast(`🔔 Đã nạp bản rút gọn (${picked.length} mục) vào System Prompt!`);
+                    if (modalEl) renderAll();
+                  } else {
+                    failTask(tid, 'Không ghi được vào ô System');
+                  }
+                } finally { busy = false; }
               }
             }, '⚡ Nạp mục đã chọn'),
             el('button', {
@@ -4198,27 +4821,85 @@
       if (cachedSections.length) renderSectionsUI();
       body.append(loreSec);
 
-      if (origMeta && origMeta.len > 0) {
+      if (SNAP_META.length > 0) {
+        const snapList = el('div', { class: 'sph-list' });
+        SNAP_META.forEach((sn, idx) => {
+          const hm = new Date(sn.ts || 0).toLocaleString('vi-VN', { hour: '2-digit', minute: '2-digit', day: '2-digit', month: '2-digit' });
+          snapList.append(el('div', { class: 'sph-item' },
+            el('div', { class: 'sph-item-info' },
+              el('div', { class: 'sph-item-nm' }, `#${idx + 1} · ${sn.title || 'System Prompt'}`),
+              el('div', { class: 'sph-item-pr' }, `${sn.reason || 'Snapshot'} · ${hm} · ≈${estTokens(sn.len).toLocaleString('vi-VN')} tok`)
+            ),
+            el('div', { class: 'sph-item-acts' },
+              el('button', {
+                class: 'sph-btn pri xs', type: 'button', title: 'Khôi phục bản Snapshot này vào chat',
+                onclick: async () => {
+                  if (busy) { toast('⏳ Đang có tác vụ khác chạy!'); return; }
+                  const full = await BigStore.loadSnapshot(sn.id);
+                  if (!full || !full.text) { toast('Không tìm thấy dữ liệu Snapshot trong IndexedDB!'); return; }
+                  if (!confirm(`Khôi phục Snapshot “${sn.title}” (${formatMetaStats(full.len, full.lines)}) vào System Prompt?`)) return;
+                  busy = true;
+                  const expectedCid = getChatId();
+                  const tid = beginTask('Đang khôi phục Snapshot', 'Có thể sang app khác — xong sẽ kêu chuông!');
+                  try {
+                    const ok = await writeSystemPromptFast(full.text, null, tid, expectedCid);
+                    if (ok) {
+                      await waitForGoogleSaveIdle(tid);
+                      finishTask(tid, 'Đã khôi phục Snapshot!', true);
+                      toast('🔔 Đã khôi phục Snapshot thành công!');
+                    } else {
+                      failTask(tid, 'Không ghi được vào ô System');
+                    }
+                  } finally { busy = false; }
+                }
+              }, '♻️ Khôi phục'),
+              el('button', {
+                class: 'sph-btn xs', type: 'button', title: 'Tải .TXT',
+                onclick: async () => {
+                  const full = await BigStore.loadSnapshot(sn.id);
+                  if (full && full.text) downloadTxtFile(full.text, full.title, `_Snap${idx + 1}`, true);
+                }
+              }, '📥'),
+              el('button', {
+                class: 'sph-btn xs del', type: 'button', title: 'Xóa Snapshot này',
+                onclick: async () => {
+                  await BigStore.deleteSnapshot(sn.id);
+                  renderAll();
+                }
+              }, '✕')
+            )
+          ));
+        });
         body.append(el('div', { class: 'sph-sec' },
-          el('div', { class: 'sph-sec-t' }, '♻️ Bản sao lưu gốc (trước khi cắt / xoá trắng)'),
+          el('div', { class: 'sph-sec-t' }, `♻️ Lịch sử Snapshot tự lưu (${SNAP_META.length}/${SNAP_MAX_HISTORY})`),
+          el('p', { class: 'sph-hint' }, 'Tự động lưu vòng 5 bản gần nhất trước mọi thao tác nhập, dán/gỡ lệnh, nén rác hoặc xóa trắng.'),
+          snapList
+        ));
+      } else if (origMeta && origMeta.len > 0) {
+        body.append(el('div', { class: 'sph-sec' },
+          el('div', { class: 'sph-sec-t' }, '♻️ Bản sao lưu gốc gần nhất'),
           el('div', { class: 'sph-stat' }, el('b', {}, origMeta.title || 'Bản gốc'), el('br', {}), formatMetaStats(origMeta.len, origMeta.lines)),
           el('div', { class: 'sph-row' },
             el('button', {
               class: 'sph-btn pri sm', style: 'flex:1;', type: 'button',
               onclick: async () => {
+                if (busy) { toast('⏳ Đang có tác vụ khác chạy!'); return; }
                 const orig = await BigStore.loadOrigBackup();
                 if (!orig || !orig.text) return;
                 if (!confirm(`Khôi phục toàn bộ bản gốc (${formatMetaStats(orig.len, orig.lines)}) vào System Prompt?`)) return;
+                busy = true;
+                const expectedCid = getChatId();
                 const tid = beginTask('Đang khôi phục bản gốc', 'Có thể sang app khác — xong sẽ kêu chuông!');
-                const ok = await writeSystemPromptFast(orig.text, null, tid);
-                if (ok) {
-                  await waitForGoogleSaveIdle(tid);
-                  finishTask(tid, 'Đã khôi phục bản gốc đầy đủ!', true);
-                  toast('🔔 Đã khôi phục bản gốc đầy đủ!');
-                } else {
-                  failTask(tid, 'Không mở được ô System');
-                  toast('Không mở được ô System Instructions!');
-                }
+                try {
+                  const ok = await writeSystemPromptFast(orig.text, null, tid, expectedCid);
+                  if (ok) {
+                    await waitForGoogleSaveIdle(tid);
+                    finishTask(tid, 'Đã khôi phục bản gốc đầy đủ!', true);
+                    toast('🔔 Đã khôi phục bản gốc đầy đủ!');
+                  } else {
+                    failTask(tid, 'Không ghi được vào ô System');
+                  }
+                } finally { busy = false; }
               }
             }, '♻️ Khôi phục vào chat'),
             el('button', {
@@ -4357,13 +5038,29 @@
           el('div', { class: 'sph-row' },
             el('button', {
               class: 'sph-btn pri sm', style: 'flex:1;', type: 'button',
-              onclick: async () => { await applyOrderedCommands(CMD_QUEUE); }
+              onclick: async () => { if (await applyOrderedCommands(CMD_QUEUE) && modalEl) renderAll(); }
             }, `⚡ Dán ${CMD_QUEUE.length} lệnh theo thứ tự`),
+            el('button', {
+              class: 'sph-btn sm', type: 'button', title: 'Lưu hàng đợi hiện tại thành Bộ lệnh mẫu để dùng lại 1 chạm',
+              onclick: () => {
+                const nm = prompt('Đặt tên Bộ lệnh mẫu (VD: Combo Hiện Đại, Combo Võng Du):');
+                if (!nm || !nm.trim()) return;
+                const cleanNm = nm.trim().slice(0, 60);
+                const idxOld = CMD_PRESETS.findIndex(p => p.name.toLowerCase() === cleanNm.toLowerCase());
+                const entry = { id: idxOld >= 0 ? CMD_PRESETS[idxOld].id : uid(), name: cleanNm, ts: Date.now(), items: JSON.parse(JSON.stringify(CMD_QUEUE)) };
+                if (idxOld >= 0) CMD_PRESETS[idxOld] = entry;
+                else CMD_PRESETS.unshift(entry);
+                if (CMD_PRESETS.length > 24) CMD_PRESETS.length = 24;
+                savePresets();
+                renderPresetBox();
+                toast(`💾 Đã lưu bộ lệnh “${cleanNm}” (${CMD_QUEUE.length} lệnh)!`);
+              }
+            }, '💾 Lưu Bộ'),
             el('button', {
               class: 'sph-btn del sm', type: 'button', title: 'Gỡ toàn bộ các lệnh trong hàng đợi khỏi System Prompt',
               onclick: async () => {
                 if (!confirm(`Gỡ ${CMD_QUEUE.length} lệnh trong hàng đợi khỏi System Prompt?`)) return;
-                await removeCommandsFromSys(CMD_QUEUE);
+                if (await removeCommandsFromSys(CMD_QUEUE) && modalEl) renderAll();
               }
             }, '🗑️ Gỡ'),
             el('button', {
@@ -4443,17 +5140,22 @@
               class: 'sph-item-info',
               onclick: () => toast(`${item.name}: ${item.text.slice(0, 120)}${item.text.length > 120 ? '…' : ''}`, 3600)
             },
-              el('div', { class: 'sph-item-nm' }, item.name),
+              el('div', { class: 'sph-item-nm' },
+                item.name,
+                (knownSysNorm && item.text && knownSysNorm.includes(normEol(item.text).trim()))
+                  ? el('span', { class: 'sph-in-sys' }, '● Đã có')
+                  : null
+              ),
               el('div', { class: 'sph-item-pr' }, item.text.replace(/\s+/g, ' '))
             ),
             el('div', { class: 'sph-item-acts' },
               el('button', {
                 class: 'sph-btn pri sm', type: 'button',
-                onclick: () => applyOrderedCommands([{ name: item.name, text: item.text, pos: CFG.insertPos }])
+                onclick: async () => { if (await applyOrderedCommands([{ name: item.name, text: item.text, pos: CFG.insertPos }]) && modalEl) renderAll(); }
               }, CFG.insertPos === 'top' ? '⬆️ Đầu' : '⬇️ Cuối'),
               el('button', {
                 class: 'sph-btn sm del', type: 'button', title: 'Gỡ lệnh này khỏi System Prompt (không cần tắt Freeze)',
-                onclick: () => removeCommandsFromSys([item])
+                onclick: async () => { if (await removeCommandsFromSys([item]) && modalEl) renderAll(); }
               }, '🗑️'),
               src === 'local' ? el('button', { class: 'sph-btn sm', type: 'button', title: 'Sửa', onclick: () => openLocalCmdEditor(item) }, '✎') : null,
               src === 'local' ? el('button', {
@@ -4473,12 +5175,57 @@
         }
       };
 
+      const knownSysNorm = getKnownSysTextForCurrentChat();
+      const presetHost = el('div', {});
+      const renderPresetBox = () => {
+        presetHost.replaceChildren();
+        if (!CMD_PRESETS.length) return;
+        const pList = el('div', { class: 'sph-qbox' });
+        CMD_PRESETS.forEach((p, idx) => {
+          pList.append(el('div', { class: 'sph-qrow' },
+            el('span', { class: 'sph-qname', title: p.items.map(x => x.name).join(' · ') }, `📦 ${p.name} (${p.items.length})`),
+            el('button', {
+              class: 'sph-btn xs', type: 'button', title: 'Nạp bộ này vào Hàng đợi để chỉnh thêm',
+              onclick: () => {
+                CMD_QUEUE = JSON.parse(JSON.stringify(p.items));
+                saveQueue(); renderQueueBox(); fillList();
+                toast(`📋 Đã nạp bộ “${p.name}” vào hàng đợi!`);
+              }
+            }, '📋 Nạp'),
+            el('button', {
+              class: 'sph-btn xs pri', type: 'button', title: 'Dán ngay toàn bộ lệnh trong bộ này',
+              onclick: async () => { if (await applyOrderedCommands(p.items) && modalEl) renderAll(); }
+            }, '⚡ Dán'),
+            el('button', {
+              class: 'sph-btn xs del', type: 'button', title: 'Xóa bộ lệnh mẫu này',
+              onclick: () => {
+                if (!confirm(`Xóa bộ lệnh mẫu “${p.name}”?`)) return;
+                CMD_PRESETS.splice(idx, 1);
+                savePresets(); renderPresetBox();
+              }
+            }, '✕')
+          ));
+        });
+        presetHost.append(el('div', { class: 'sph-sec' },
+          el('div', { class: 'sph-sec-t' }, `📦 Bộ lệnh mẫu đã lưu (${CMD_PRESETS.length})`),
+          pList
+        ));
+      };
+
       const searchInp = el('input', {
         class: 'sph-inp', type: 'search', placeholder: '🔍 Tìm tên lệnh hoặc nội dung... (Tick để xếp thứ tự #1, #2, #3)', value: cmdSearch,
         oninput: e => { cmdSearch = e.target.value; fillList(); }
       });
 
-      body.append(posSec, queueHost, el('div', { class: 'sph-sec' }, srcRow, sheetBar, searchInp, listWrap));
+      const activeInSysCnt = knownSysNorm
+        ? curList().filter(c => c.text && knownSysNorm.includes(normEol(c.text).trim())).length
+        : 0;
+      const sysScanHint = knownSysNorm
+        ? el('div', { class: 'sph-hint', style: 'font-size:10.5px;' }, `🔎 Đang nhận diện ${activeInSysCnt}/${curList().length} lệnh đã có sẵn trong System Prompt của phòng này.`)
+        : null;
+
+      body.append(posSec, presetHost, queueHost, el('div', { class: 'sph-sec' }, srcRow, sheetBar, searchInp, sysScanHint, listWrap));
+      renderPresetBox();
       renderQueueBox();
       fillList();
     };
@@ -4710,8 +5457,8 @@
           const t = recs[i].target;
           const node = t && (t.nodeType === 1 ? t : t.parentElement);
           if (!node || !node.closest) continue;
-          // Bỏ qua mọi thay đổi do chính Prompt Studio, Theme hoặc tin nhắn AI đang stream để không chạy thừa
-          if (node.closest('[data-sph], [data-pico], ms-chat-turn')) continue;
+          // Bỏ qua mọi thay đổi do chính Prompt Studio, Grimoire Theme hoặc tin nhắn AI đang stream
+          if (node.closest('[data-sph], [data-pico], [data-grim-sys-panel], #grim-modal-backdrop, .grim-submodal-backdrop, ms-chat-turn')) continue;
           relevant = true;
           break;
         }
@@ -4720,8 +5467,8 @@
           obsTm = 0;
           syncFreezeBanner();
           syncLaunchButtons();
-          captureCtrlIfVisible();
-        }, 65);
+          if (isRunPanelOpen()) captureCtrlIfVisible();
+        }, 220);
       });
       mo.observe(document.body, { childList: true, subtree: true });
     } catch (e) {}
@@ -4733,6 +5480,13 @@
         showPendingExportBar(pendingBgExport);
       }
     });
+    document.addEventListener('keydown', e => {
+      if (e.key !== 'Escape') return;
+      if (sphSysCleanModal) { e.preventDefault(); sphSysCleanModal.remove(); sphSysCleanModal = null; return; }
+      if (sphAnnModal) { e.preventDefault(); markAllAnnsSeen(); sphAnnModal.remove(); sphAnnModal = null; return; }
+      if (sphUpdModal) { e.preventDefault(); sphUpdModal.remove(); sphUpdModal = null; return; }
+      if (modalEl) { e.preventDefault(); closeModal(); }
+    }, true);
     ['pointerdown', 'keydown'].forEach(ev => window.addEventListener(ev, getAudioCtx, { passive: true, once: true }));
   }
 
