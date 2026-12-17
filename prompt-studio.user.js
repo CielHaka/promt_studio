@@ -2,7 +2,7 @@
 // @name         🧰 AI Studio Prompt Studio
 // @author       @Mèo-xù
 // @namespace    https://aistudio.google.com/
-// @version      2.5.0
+// @version      2.5.1
 // @updateURL    https://raw.githubusercontent.com/CielHaka/promt_studio/main/prompt-studio.user.js
 // @downloadURL  https://raw.githubusercontent.com/CielHaka/promt_studio/main/prompt-studio.user.js
 // @description  Tiện ích độc lập cho Google AI Studio: Nút mở gọn trong thanh menu trái, Freeze System Prompt siêu nhanh không phá layout, Turbo Render >300k–500k token, Mèo PiP + Âm nền giữ tab, Chuông báo 3 kiểu, Worker nén rác & tách Lorebook, Hàng đợi lệnh ĐẦU/CUỐI, Tin từ tác giả & Tự động cập nhật GitHub.
@@ -25,8 +25,9 @@
   'use strict';
   if (window.__AISTUDIO_PROMPT_STUDIO_ACTIVE__) return;
   window.__AISTUDIO_PROMPT_STUDIO_ACTIVE__ = true;
+  try { if (document.documentElement) document.documentElement.setAttribute('data-sph-active', '1'); } catch (e) {}
 
-  const APP_VER = '2.5.0';
+  const APP_VER = '2.5.1';
   const GH_BASE = 'https://raw.githubusercontent.com/CielHaka/promt_studio/main/';
   const GH_SCRIPT_URL = GH_BASE + 'prompt-studio.user.js';
   const GH_ANN_URL = GH_BASE + 'tin.json';
@@ -1930,6 +1931,8 @@
 
   function applyPerfAttrs() {
     const root = document.documentElement;
+    if (!root) return;
+    setAttrIfDiff(root, 'data-sph-active', '1');
     setAttrIfDiff(root, 'data-sph-freeze', CFG.freezeSys ? '1' : '0');
     setAttrIfDiff(root, 'data-sph-sys-unlocked', sysTempUnlocked ? '1' : '0');
     setAttrIfDiff(root, 'data-sph-turbo', CFG.turboRender ? '1' : '0');
@@ -2740,8 +2743,8 @@
       saveCtrlSnapshot(st);
       return st;
     }
-    document.documentElement.setAttribute('data-sph-freeze', '1');
-    document.documentElement.setAttribute('data-sph-sys-unlocked', '0');
+    setAttrIfDiff(document.documentElement, 'data-sph-freeze', '1');
+    setAttrIfDiff(document.documentElement, 'data-sph-sys-unlocked', '0');
     try {
       const btn = findRunSettingsBtn();
       const t0 = Date.now();
@@ -3477,13 +3480,30 @@ Tiếp tục?`
       content-visibility: hidden !important;
     }
 
-    /* Khi người dùng bấm Mở sửa tạm: gỡ contain để cdkTextareaAutosize không bị giật nhảy chiều cao */
+    /* Khi người dùng bấm Mở sửa tạm: gỡ contain, tắt thẻ đo autosize & khóa chiều cao khung textarea chống giật nhảy */
     html[data-sph-sys-unlocked="1"] ms-system-instructions,
     html[data-sph-sys-unlocked="1"] .system-instructions-card,
     html[data-sph-sys-unlocked="1"] [data-sph-sys-host="1"],
     html[data-sph-sys-unlocked="1"] ms-right-side-panel,
     html[data-sph-sys-unlocked="1"] ms-run-settings {
       contain: none !important;
+    }
+    html[data-sph-sys-unlocked="1"] ms-system-instructions:not([data-sph-short="1"]) textarea.cdk-textarea-autosize-measurer,
+    html[data-sph-sys-unlocked="1"] .system-instructions-card:not([data-sph-short="1"]) textarea.cdk-textarea-autosize-measurer,
+    html[data-sph-sys-unlocked="1"] [data-sph-sys-host="1"]:not([data-sph-short="1"]) textarea.cdk-textarea-autosize-measurer {
+      display: none !important;
+      height: 0 !important;
+    }
+    html[data-sph-sys-unlocked="1"] ms-system-instructions:not([data-sph-short="1"]) textarea:not(.cdk-textarea-autosize-measurer),
+    html[data-sph-sys-unlocked="1"] .system-instructions-card:not([data-sph-short="1"]) textarea:not(.cdk-textarea-autosize-measurer),
+    html[data-sph-sys-unlocked="1"] [data-sph-sys-host="1"]:not([data-sph-short="1"]) textarea:not(.cdk-textarea-autosize-measurer) {
+      height: clamp(180px, calc(100dvh - 280px), 680px) !important;
+      max-height: calc(100dvh - 210px) !important;
+      min-height: 180px !important;
+      overflow-y: auto !important;
+      overflow-anchor: none !important;
+      resize: vertical !important;
+      flex: 0 0 auto !important;
     }
 
     html[data-sph-turbo="1"] ms-chat-turn {
@@ -5458,7 +5478,7 @@ Tiếp tục?`
           const node = t && (t.nodeType === 1 ? t : t.parentElement);
           if (!node || !node.closest) continue;
           // Bỏ qua mọi thay đổi do chính Prompt Studio, Grimoire Theme hoặc tin nhắn AI đang stream
-          if (node.closest('[data-sph], [data-pico], [data-grim-sys-panel], #grim-modal-backdrop, .grim-submodal-backdrop, ms-chat-turn')) continue;
+          if (node.closest('[data-sph], [data-pico], [data-pico-pc], [data-grim-sys-panel], #grim-modal-backdrop, .grim-submodal-backdrop, ms-chat-turn')) continue;
           relevant = true;
           break;
         }
@@ -5467,7 +5487,7 @@ Tiếp tục?`
           obsTm = 0;
           syncFreezeBanner();
           syncLaunchButtons();
-          if (isRunPanelOpen()) captureCtrlIfVisible();
+          if (!sysTempUnlocked && isRunPanelOpen()) captureCtrlIfVisible();
         }, 220);
       });
       mo.observe(document.body, { childList: true, subtree: true });
